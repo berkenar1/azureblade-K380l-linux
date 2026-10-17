@@ -1,0 +1,18 @@
+# kernel build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.module-common.o
+modules.order
+Module.symvers
+tools/rpp_test
+# VM artifacts
+vm/rootfs/
+vm/initramfs.cpio.gz
+vm/logs/
+# Ghidra project (large, regenerable)
+decomp/ghidra_proj/
+# duplicate extraction
+extracted_new/

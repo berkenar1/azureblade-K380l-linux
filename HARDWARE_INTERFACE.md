@@ -1,0 +1,564 @@
+# AzureBlade K-series NPU — Driver Interface Notes (for Linux port)
+
+Reverse-engineered from the Windows driver package `yalc037fft930gh0.exe`
+(Lenovo-repackaged Inno Setup). All facts below are **observed** from the
+shipped artifacts unless marked *(inferred)*. Nothing was executed.
+
+## 1. Artifacts
+
+| File | SHA-256 (driver) | What it is |
+|------|------|------------|
+| `rpp_drv_win.sys` | `2e96873c…f3d1` | KMDF 1.15 PCIe function driver, x86-64, 277 funcs |
+| `rpp_drv_win.inf` | — | PnP install info |
+| `firmware.bin` | — | RISC-V firmware image for the on-chip core (65080 B) |
+| `config.bin` | — | Device config blob (1064 B) |
+| `rpp_drv_win.cat` | — | Authenticode catalog |
+
+Internal project name is **`rpp`** ("Reconfigurable Parallel Processor").
+Source tree (from leftover debug paths):
+`rpp_drv_win/driver/{Device,Queue,rpp_dev,rpp_mod,rpp_dma,rpp_hal_dma}.c`.
+PDB: `rpp_drv_win.pdb`. Vendor: XDL Technologies Inc.
+
+## 2. PCIe identity
+
+- **VID:DID = `1F2E:00C1`**, subsystem `17AA:3801` (Lenovo). This is the
+  K-series; the probe accepts a whole **family**, not just `00C1`.
+- The driver re-checks VID/DID at probe (`Rpp PCIe config incorrect deviceID…`).
+  The accepted set (verified from `FUN_14002266c`, rpp_dev.c, which reads 0x100
+  bytes of config space) is:
+  ```
+  accept if  (VEN == 0x16C3 && DEV == 0xABCD)          ; alt / prototype board
+          OR (VEN == 0x1F2E && DEV in {0x00A1, 0x00B1, 0x00C1} && DEV != 0x00D1)
+  ```
+  (The device-ID test is `(DEV - 0xA1) & 0xFFCF == 0` → {A1,B1,C1,D1}, then D1
+  excluded.) `00A1` is very likely the INF's commented "A-series"; `00D1` is
+  explicitly rejected. A Linux match table must list `1F2E:00A1/00B1/00C1` and
+  `16C3:ABCD`, not only `00C1`.
+- MSI interrupts, `MessageNumberLimit = 16` (INF requests; 32 in a comment).
+  Code also handles legacy INTx (`CmResourceTypeInterrupt INTx found`).
+- Power: D3cold supported (`D3ColdSupported=0x12`), S0 idle / wake armed,
+  modern-standby hints (`WdfDirectedPowerTransitionEnable`, `IdleInWorkingState`).
+- Driver class `System`, KMDF 1.15, service name `Rpp`, demand-start.
+
+## 3. BAR layout *(partially inferred)*
+
+The driver maps multiple BARs via `RppMapHWResource` and distinguishes a
+**"Small Bar"** vs **"Normal Bar"** configuration at runtime
+(`Small Bar!!!!!` / `Normal Bar !!!!!!`). Each resource is logged as:
+
+```
+BAR: %d, BAR Base Address: 0x%x, Type: Memory, PhyAddress: 0x%x, Len: %x
+```
+
+- There is a dedicated **PCIe/eDMA register window** (logged as
+  `before/after pcie dma regsiter addr`). The DMA controller is a
+  **Synopsys DesignWare eDMA**-style block (separate read/write channels,
+  linked-list descriptors, watermark/weight per channel — see §6).
+- "Small Bar solution" path exists for when the device memory window is too
+  small to map fully (`Unsupport address 0x%x at small bar solution`), i.e. a
+  windowed/paged access mode. A Linux driver must handle both.
+
+## 4. On-chip "MPU" (RISC-V core) + device address space
+
+The accelerator contains a RISC-V core the driver calls the **MPU**.
+Device (endpoint) addresses are 40-bit, formed as `0x10_00000000 | offset`:
+
+| Device address | Meaning |
+|---|---|
+| `0x1010100000` | ICCM base — firmware code is copied here |
+| `0x101004fd00`  | config region target (from `config.bin` header, see §5) |
+| `0x101004fe00`  | MPU mailbox/status block (read as 0x40 bytes at firmware load) |
+| `0x101004fffc`  | **handshake mailbox** — write `0xBEEF` to boot, poll for `0xABCD` ready (see §10.3) |
+| `0x10100410c0`  | config-element target (written during the `0xCACC` config path) |
+| `0x4ffd4` (`0x101004ffd4`), `0x26000` (`0x1010026000`) | MPU error-code / PC regs (read on timeout) |
+
+Access to this space goes through the eDMA engine, not direct MMIO, via the
+mailbox primitive **`rpp_mpu_xfer`** (`FUN_14000f3a0`):
+
+```
+rpp_mpu_xfer(dev, host_addr, dev_addr, size, direction, timeout)
+  direction 0 = read from device, 1 = write to device
+  - takes a per-direction mutex (read uses devext+0xE50, write +0xE20)
+  - polls a ready status (FUN_140005a98) up to 99999 spins w/ KeDelayExecutionThread
+  - performs the block copy via the eDMA (FUN_14000a348)
+  - releases mutex
+```
+
+## 5. Blob format (firmware.bin and config.bin share it)
+
+64-byte header, little-endian:
+
+| Off | Size | Field | config.bin | firmware.bin |
+|----|----|-------|-----------|--------------|
+| 0x00 | 4 | **magic** `0x0000CACC` | ✓ | ✓ |
+| 0x04 | 4 | CRC/hash (integrity; `damage(0x%x)` check) — bytes in file order; LE u32 is `0x3560E182` / `0x8BEE4A50` | 0x82E16035 | 0x504AEE8B |
+| 0x08 | 4 | version/type | 0x58 | 1 |
+| 0x0C | 4 | header size = `0x40` | ✓ | ✓ |
+| 0x10 | 4 | target device addr (low) | 0x1004FD00 | 0x0000FCD8 |
+| 0x14 | 4 | size/flags | | |
+| 0x40 | … | payload | config records | **RISC-V code** (ICCM image) |
+
+- Firmware payload starts with RISC-V instructions (`lui`, CSR writes) →
+  loaded to ICCM `0x1010100000` (the address is also embedded in firmware.bin's
+  own payload at offset 0x48: `00 00 10 10 10 00 00 00`), size-checked against ICCM space
+  (`firmware.bin size … exceeds ICCM space`).
+- `config.bin` is parsed as records and checked:
+  `The firmware config version is not 0x3 … Not support` — **config version
+  must be 0x3**. Also `config.bin size … exceeds control header 2 space`.
+- Load sequence (`rpp_firmware_load`, `FUN_14000c348`): read MPU code version;
+  old versions can't be reflashed (`old version mpu code … not support load`);
+  if already loaded, skip (`firmware already loader.`); otherwise stream header
+  + elements over the mailbox, each element signature-checked, then write/read
+  `firmware_status` handshake until ready (or timeout).
+- Files are read from the driver's own directory with `ZwCreateFile`
+  (`rpp_get_firmware_path` uses `IoGetDriverDirectory`). On Linux this maps to
+  `request_firmware("firmware.bin"/"config.bin")`.
+
+## 6. eDMA engine = Synopsys DesignWare PCIe eDMA (CONFIRMED)
+
+The register offsets touched by the HAL (`rpp_hal_dma.c`) match the standard
+**DesignWare eDMA "unrolled" register map** exactly. This is important: the
+mainline Linux kernel already has a driver for this IP at
+`drivers/dma/dw-edma/` (`dw_edma`), which can likely be reused rather than
+writing the DMA engine from scratch.
+
+Register base = the PCIe/eDMA BAR window (`before/after pcie dma regsiter addr`).
+Offsets verified from decompilation:
+
+| Offset | Register (DW eDMA name) | Observed use |
+|---|---|---|
+| `0x08` | `DMA_CTRL` | wr chan count = bits[3:0], rd chan count = bits[19:16] (`FUN_140005a84`) |
+| `0x0C` | `DMA_WRITE_ENGINE_EN` | write 1/0 to enable/disable write engine (`DmaSetOp`) |
+| `0x2C` | `DMA_READ_ENGINE_EN` | write 1/0 to enable/disable read engine |
+| `0x4C` | `DMA_WRITE_INT_STATUS` | done=bits[n], abort=bits[16+n] per channel (`DmaQueryIntSrc`) |
+| `0x60/0x64` | `WRITE_DONE_IMWR_LOW/HIGH` | MSI target addr for write-done IRQ (`HalDmaInit`) |
+| `0x68/0x6C` | `WRITE_ABORT_IMWR_LOW/HIGH` | MSI target addr for write-abort IRQ |
+| `0x70 + n*2` | `WRITE_CHn_IMWR_DATA` (16-bit) | per-channel MSI data, write side |
+| `0xA0` | `DMA_READ_INT_STATUS` | done/abort per channel, read side |
+| `0xCC/0xD0` | `READ_DONE_IMWR_LOW/HIGH` | MSI target addr for read-done IRQ |
+| `0xD4/0xD8` | `READ_ABORT_IMWR_LOW/HIGH` | MSI target addr for read-abort IRQ |
+| `0xDC + n*2` | `READ_CHn_IMWR_DATA` (16-bit) | per-channel MSI data, read side |
+| `0x200 + n*0x200` | write `CHn_CONTROL1`/status | channel done status = bits[6:5] (`FUN_140005a98`) |
+| `0x300 + n*0x200` | read `CHn_CONTROL1`/status | channel done status = bits[6:5] |
+
+`HalDmaInit` (`FUN_140006ca8`) sequence:
+1. Disable both engines (`DMA_WRITE/READ_ENGINE_EN = 0`).
+2. Read channel counts from `DMA_CTRL`.
+3. Program done/abort IMWR MSI addresses (write + read).
+4. Program per-channel IMWR MSI data for each active wr/rd channel.
+5. Zero a 0x680-byte channel bookkeeping area.
+6. Re-enable both engines.
+
+Other details:
+- **Linked-list descriptors**: per-channel `LLPhyAddr[]`/`LLVirAddr[]`,
+  `MAX_LL_LEN`, element fields `FeedSize, LLElements, WaterMark, Recycle,
+  Weight, ElementIdx`. Contiguous LL memory via `MmAllocateContiguousMemory`.
+- Per-channel context block = **0x68 bytes**, array at
+  `halctx + 0x108` (write) and `+ 0x108 + 0x340` (read), up to 8 channels each
+  (`HalDmaState` = `FUN_140007140`). State field at +0x38 (value 4 = idle/done).
+- `rpp_mpu_xfer` → `FUN_14000a348` (rpp_hal_pcie.c) → `FUN_140008cdc` submits a
+  single-block descriptor `(dev, 0, direction, dev_addr, host_addr, size)`.
+- Reset/flush op `DmaSetOp` (`FUN_1400060a8`) writes the engine-en reg and
+  spin-waits up to 200 iterations for propagation.
+- Transfer direction encoded `dirc`; single-block and scatter/ping-pong
+  (`channel ping`/`channel pong`) modes exist.
+- ISR path: `RppEvtInterruptIsr` → DPC `RppDmaDpc` → `HalDmaISR2`
+  (`Resuming DMA transfer from non-fatal error…` on recoverable faults).
+
+## 7. IOCTL interface (userspace API) — device type `FILE_DEVICE_UNKNOWN` (0x22)
+
+Dispatcher: `EvtIoDeviceControl` = `FUN_14001dab0` (Queue.c). All METHOD_BUFFERED
+except the two DMA ones (METHOD_OUT_DIRECT = user buffer mapped via MDL).
+Sizes are the validated min input/output buffer lengths.
+
+| IOCTL code | func | in/out min | handler | likely purpose *(inferred from size/handler)* |
+|---|---|---|---|---|
+| `0x226400` | 0x900 | — | (none) | no-op / open handshake (returns success) |
+| `0x226404` | 0x901 | in≥0x28, out≥0x28 | `FUN_14001f058` | op taking 0x28 struct, returns 0x28 |
+| `0x226408` | 0x902 | in≥0x88, out≥0x88 | `FUN_14001f914` | op taking 0x88 struct (large param block) |
+| `0x22640c` | 0x903 | in≥0x28, out≥0x28 | `FUN_14001f440` | PCI BAR read/write (`RppReadWritePciBar`) |
+| `0x226438` | 0x90e | out≥0x40 | `FUN_14001fbe0` | query → fills 0x40 struct (info/caps) |
+| `0x22e428` | 0x90a | in≥0x10 | `FUN_140004018` | set param / power state (0x10 struct) |
+| `0x22e42c` | 0x90b | in≥0x10 | `FUN_1400043ac` | set param / worker mode (0x10 struct) |
+| `0x22e43c` | 0x90f | in≥0x40 | `FUN_140021938` | 0x40-byte command |
+| `0x22e440` | 0x910 | in≥0x40 | `FUN_140021188` | 0x40-byte command |
+| `0x22e450` | 0x914 | in≥0x88 | `FUN_14001fd1c` | 0x88 command block |
+| `0x22e454` | 0x915 | — | `FUN_14001f59c` | simple action (no args) |
+| `0x22e458` | 0x916 | — | `FUN_14001f778` | simple action (no args) |
+| `0x22e45e` | 0x917 | in≥0x40, **OUT_DIRECT** | `FUN_14001ffac` | **DMA xfer** (user buf via MDL), 0x40 descriptor |
+| `0x22e462` | 0x918 | in≥0x40, **OUT_DIRECT** | `FUN_140020898` | **DMA xfer** (user buf via MDL), 0x40 descriptor |
+
+Notes:
+- Before every IOCTL the driver records the caller's PID/SID and calls
+  `RppUpgradeSidByProcessId` (`FUN_1400013f8`) — access/bookkeeping tied to the
+  calling process; codes `0x22e454/0x22e450/0x226400` get a special flag.
+- The two **OUT_DIRECT** IOCTLs (0x917/0x918) are the bulk host↔device DMA
+  path. The 0x40-byte input descriptor carries
+  `{mode, size, host_offset, host_addr, dev_offset, dev_addr, chan, mem_size}`
+  (from the `H2D:`/`D2H:` log format) and the output MDL is the user data
+  buffer locked for DMA.
+- User-event / completion objects: the driver registers user-supplied event
+  handles (`ObReferenceObjectByHandle`) indexed per-PID for async completion
+  (`RppEvtUserMemoryMapAndDmaRead/Write`, `RppEvtUserFileDmaRead/Write`).
+
+## 8. Device extension offsets seen (for struct mapping)
+
+| devext offset | holds |
+|---|---|
+| +0xE20 | MPU write mutex |
+| +0xE50 | MPU read mutex |
+| +0xE8…+0x118 | MPU code-version / status block (0x40 bytes read from device) |
+| +0x128 | pointer to MPU register/HAL context |
+| +0xDC0.. | DMA enabler/transaction handles (7 channels created) |
+| +0xF78 | flags; bit0 = device/firmware ready gate |
+
+## 9. Suggested Linux driver shape *(design, not observed)*
+
+1. PCI driver matching the family `1F2E:00A1/00B1/00C1` + `16C3:ABCD` (see §2);
+   `pci_enable_device`, `pci_request_regions`,
+   map BARs (handle small-BAR windowed mode), `pci_alloc_irq_vectors` for MSI.
+2. At probe: verify link, map eDMA register window, discover rd/wr channels,
+   allocate contiguous LL descriptor memory, program MSI addr/data.
+3. `request_firmware` for `firmware.bin`/`config.bin`; validate magic
+   `0x0000CACC`, CRC, config version 0x3; stream to ICCM/mailbox via eDMA using
+   the `rpp_mpu_xfer` handshake; poll firmware_status.
+4. Expose a chardev (`/dev/rpp0`) with an ioctl set mirroring §7, or a cleaner
+   custom ABI; implement the H2D/D2H bulk path with `dma_map_sg` + the eDMA
+   linked-list, completion via MSI→threaded IRQ.
+5. Power management via runtime PM (D3cold).
+
+## 10. Completed Findings (Decompilation Results)
+
+### 10.1 Linked-List Descriptor Format (24 bytes / 6 dwords)
+Each descriptor element in the Synopsys DW eDMA engine is 24 bytes (function `FUN_140005e4c`):
+- `+0x00`: **Control Word** (`uint32`)
+  - Bit 0: Cycle bit (`CB`)
+  - Bit 2: Link bit (1 = Link element pointing to next descriptor page, 0 = data transfer)
+  - Bits 3..4: Interrupt Enable (`LIE` / `RIE` / Transfer Complete interrupt)
+- `+0x04`: **Transfer Size** (`uint32` bytes, max 64 MB)
+- `+0x08`: **Source Address Low** (`uint32`, SAR low)
+- `+0x0C`: **Source Address High** (`uint32`, SAR high)
+- `+0x10`: **Destination Address Low** (`uint32`, DAR low)
+- `+0x14`: **Destination Address High** (`uint32`, DAR high)
+
+### 10.2 Channel Register Map (BAR 2)
+Base window: BAR 2 (2 MB window).
+- Channel spacing: `0x200` bytes per channel.
+- Write channels: `0x200 + n * 0x200`
+- Read channels: `0x300 + n * 0x200`
+- Register offsets within channel block:
+  - `+0x08`: `CHn_CONTROL1`
+  - `+0x0C`: `CHn_LLP_LOW` (physical address of descriptor list)
+  - `+0x10`: `CHn_LLP_HIGH`
+  - `+0x14`: `CHn_SAR_LOW`
+  - `+0x18`: `CHn_SAR_HIGH`
+  - `+0x1C`: `CHn_DAR_LOW`
+  - `+0x20`: `CHn_DAR_HIGH`
+- Engine Doorbells:
+  - Write Engine Doorbell: `BAR2 + 0x10` (`channel & 7 | (abort << 31)`)
+  - Read Engine Doorbell: `BAR2 + 0x30` (`channel & 7 | (abort << 31)`)
+- Engine Enables:
+  - Write Engine Enable: `BAR2 + 0x0C` (1 to enable)
+  - Read Engine Enable: `BAR2 + 0x2C` (1 to enable)
+
+### 10.3 MPU Firmware Loading & Handshake Protocol
+Sequence in `FUN_14000c348`:
+1. Check if MPU firmware is already running:
+   Read 4 bytes from mailbox register `0x101004fffc`. If `status == 0x0000ABCD`, firmware is already loaded; skip loading.
+2. If not running:
+   - Stream `config.bin` payload to `0x101004fd00` (length 0x40 or 0x100).
+   - Stream `firmware.bin` payload (RISC-V code) to ICCM at `0x1010100000`.
+   - Write boot trigger `0x0000BEEF` to `0x101004fffc` (write direction = 1).
+   - Poll `0x101004fffc` up to 100 iterations (~10 ms interval).
+   - When register returns `0x0000ABCD`, firmware boot is complete and ready.
+   - If timeout occurs, read MPU program counter at `0x1010026000` and error code at `0x101004ffd4` for diagnostics.
+
+### 10.4 IOCTL Data Structures
+- **0x28 Struct** (`struct rpp_bar_map`, used by `0x226404` MAP_BAR and `0x22640c` UNMAP_BAR):
+  ```c
+  struct rpp_bar_map {
+      uint8_t  status;       /* +0x00: bit 0 = mapped */
+      uint8_t  bar_index;    /* +0x01: 0, 1, or 2 */
+      uint16_t reserved;     /* +0x02 */
+      uint32_t length;       /* +0x04: BAR size in bytes */
+      uint64_t phys_addr;    /* +0x08: BAR physical address */
+      uint64_t kern_va;      /* +0x10: Kernel mapped virtual address */
+      uint64_t user_va;      /* +0x18: User mapped virtual address */
+      uint64_t mdl_handle;   /* +0x20: OS handle */
+  }; /* sizeof = 0x28 (40 bytes) */
+  ```
+
+- **0x88 Struct** (`struct rpp_hw_params`, used by `0x226408` GET_HW_PARAM):
+  ```c
+  struct rpp_hw_params {
+      uint64_t subcmd;       /* 1=BDF, 2=SmallBAR, 4=BAR sizes, 5=MPU status, 6/7=clock, 8=caps */
+      union {
+          char bdf[64];      /* "04:00.0" */
+          uint64_t bar_sizes[6];
+          uint64_t mpu_version_block[8]; /* 64 bytes */
+          struct {
+              uint64_t pcie_link_status;
+              uint64_t ready_flags;
+              uint64_t dma_info;
+          } caps;
+          uint64_t raw[16];
+      } data;
+  }; /* sizeof = 0x88 (136 bytes) */
+  ```
+
+- **0x40 Struct** (`struct rpp_dma_xfer`, used by `0x22e45e` DMA_WRITE and `0x22e462` DMA_READ):
+  ```c
+  struct rpp_dma_xfer {
+      uint32_t flags;        /* +0x00 */
+      uint32_t size;         /* +0x04: transfer size (<= 64MB) */
+      uint32_t host_offset;  /* +0x08: offset in user buffer */
+      uint32_t reserved1;    /* +0x0C */
+      uint64_t host_addr;    /* +0x10: user buffer pointer */
+      uint64_t dev_addr;     /* +0x18: target device offset (<= 512MB) */
+      uint64_t user_buf;     /* +0x20: DMA user buffer ptr (what 0x917/0x918 actually use) */
+      uint32_t mem_size;     /* +0x28 */
+      uint64_t reserved3;    /* +0x30 */
+      uint8_t  mode;         /* +0x38: transfer mode (2 or 3) */
+      uint8_t  channel;      /* +0x39: DMA channel */
+      uint8_t  pad[6];       /* +0x3A */
+  }; /* sizeof = 0x40 (64 bytes) */
+  ```
+
+## 11. Phase 0 verification (2026-10-17, decompiled, no hardware)
+
+Re-derived the eDMA/mailbox leaf functions from the `.sys` to confirm the
+invariants the Linux driver is built on. Every item below is **observed** in
+Ghidra output.
+
+**Confirmed exact:**
+- **LL descriptor** (`FUN_140005e4c`): 24 B stride (`idx*6` dwords); `[0]`=ctrl
+  (`CB`=bit0, interrupt=bits3-4 → `0x18`), `[1]`=size, `[2/3]`=SAR lo/hi,
+  `[4/5]`=DAR lo/hi. Matches §10.1 and `struct rpp_edma_desc`.
+- **Engine regs** (`FUN_1400060a8`/`FUN_140005a84`): `CTRL=0x08` (wr=bits[3:0],
+  rd=bits[19:16]), `WR_EN=0x0C`, `RD_EN=0x2C`, 200-spin.
+- **IMWR** (`FUN_140006038`/`FUN_140006088`): wr done `0x60/0x64`, wr abort
+  `0x68/0x6C`, rd done `0xCC/0xD0`, rd abort `0xD4/0xD8`; data `0x70+ch*2` (wr),
+  `0xDC+ch*2` (rd).
+- **Doorbell** (`FUN_140005ec0`): `BAR2+0x10` (wr engine), `BAR2+0x30` (rd
+  engine), value `channel&7 | abort<<31`.
+- **Channel status** (`FUN_140005a98`): read at channel base `+0x00`
+  (`0x200+ch*0x200` wr / `0x300+ch*0x200` rd), done = bits[6:5] (`>>5 & 3`).
+- **Per-channel sw context**: `0x68` B each, at HAL ctx `+0x108` (wr) / `+0x448`
+  (rd, i.e. `+0x108+0x340`); state field `+0x38`, value `4` = queued/idle.
+- **Size cap**: `size-1 <= 0x3FFFFFF` → max `0x4000000` (64 MB).
+- **Direction↔engine** (`FUN_14000a348`→`FUN_140008cdc`→`FUN_140007108`/`70cc`):
+  `dir=0` (read-from-device) uses DW **write** engine (sel 0, local→host);
+  `dir=1` (write-to-device) uses DW **read** engine (sel 1, host→local), with
+  SAR/DAR swapped per branch. **The Linux `rpp_mpu_xfer` mapping is correct.**
+- **config version 0x3** check exists (`"...config version is not 0x3..."`,
+  string `0x140015160`); the Linux driver does not enforce it (blobs trusted).
+- **BAR assignment** (`FUN_140022d60`): memory windows are taken in PnP
+  **enumeration order** into slots 0,1,2 (not by fixed BAR#); Small-Bar flag is
+  set when **slot-1 length == 0x200000 (2 MB)**. Slot 1 = the eDMA window =
+  Linux `BAR2`. Consistent with the driver, but the slot→PCIe-BAR# mapping is
+  only final once `lspci` confirms the silicon's BAR layout.
+
+**Channel-arm sequence recovered** (`FUN_1400080c0`, always called from the
+submit path `FUN_140008200`, then doorbell): the mailbox path is **single-block
+direct-register**, not linked-list. Per-channel register offsets confirmed as
+the standard DW eDMA unrolled layout (`FUN_140005dec/62a8/61e0/5ee8`), relative
+to the channel base (`0x200+n*0x200` wr / `0x300+n*0x200` rd):
+
+| Offset | Register | Source |
+|---|---|---|
+| `+0x00` | `CONTROL1` — write `0x04000018` for single-block; done status in bits[6:5] | `FUN_140005dec` (param=0), `FUN_140005a98` |
+| `+0x04` | `CONTROL1_HIGH` — write 0 | `FUN_140005dec` |
+| `+0x08` | `TRANSFER_SIZE` | `FUN_1400062a8` |
+| `+0x0C/+0x10` | `SAR_LOW/HIGH` | `FUN_1400061e0` |
+| `+0x14/+0x18` | `DAR_LOW/HIGH` | `FUN_140005ee8` |
+| `+0x1C/+0x20` | `LLP_LOW/HIGH` — **unused** in single-block mode | — |
+
+So `CH_CONTROL0 = 0x04000018` is **confirmed** (it is CONTROL1). The LL
+descriptor writer (`FUN_140005e4c`, §10.1) and the 16×`0x60000` descriptor
+buffers (`FUN_140008970`) belong to the separate bulk scatter/gather path, not
+the mailbox path.
+
+**Bug found and fixed (driver):** `rpp_drv.h` had the channel offsets shifted by
+one register (labelled `+0x0C`=LLP, `+0x14`=SAR, `+0x1C`=DAR), so
+`rpp_edma_transfer_sync` wrote `desc_phys→SAR`, `src→DAR`, `dst→LLP` — silent
+corruption. Corrected to the table above and rewritten as a single-block
+transfer (CONTROL1/SIZE/SAR/DAR + doorbell, no LLP). *Skipped:* the arbitration
+weight write (`FUN_14000622c`, BAR2 `0x18/0x1C` wr, `0x38/0x3C` rd, 5 bits per
+channel) — a fairness knob, not correctness; add it if channel starvation shows
+up. `rpp_edma_init` still allocates `desc_ring` (now unused) as scaffolding for
+the Phase 5 SG path.
+
+## 12. Phase 0 hypotheses (assumptions the verified facts still rest on)
+
+Everything in §11 is byte-accurate to the `.sys`. These are the load-bearing
+assumptions that decompilation **cannot** settle — each needs the VM-passthrough
+bring-up (or `lspci`) to confirm. Listed so a bring-up failure maps to one line.
+
+- **H1 — BAR index mapping.** The probe assigns memory windows by enumeration
+  order (slots 0,1,2) and the eDMA window is slot 1 @ 2 MB. We assume the
+  silicon exposes exactly three 64-bit memory BARs as BAR0(mem) / BAR2(eDMA) /
+  BAR4(ctrl), so Linux `BAR2` == slot 1 == eDMA. *Test:* `lspci -vv` BAR sizes.
+- **H2 — genuine DW eDMA.** Register offsets match the Synopsys DW eDMA
+  "unrolled" map; the `CONTROL1` single-block value `0x04000018` and any vendor
+  bit deviations are copied verbatim from what the driver writes, not understood.
+  *Test:* a 4-byte loopback DMA completes with status bits[6:5]→done.
+- **H3 — no address translation on the device side.** 40-bit device addresses
+  (ICCM `0x1010100000`, config `0x101004fd00`, …) go straight into eDMA SAR/DAR
+  with no inbound iATU/IOMMU step we haven't found. *Test:* firmware ICCM write
+  lands (MPU boots to `0xABCD`).
+- **H4 — host address is the DMA bus address.** The host side of SAR/DAR takes a
+  `dma_addr_t` with no extra outbound PCIe translation. Standard for endpoint
+  eDMA, unverified here.
+- **H5 — single block covers the firmware image.** The 65 KB firmware streams in
+  one single-block transfer (≤ 64 MB cap). Matches the one-shot Windows call;
+  assumes the engine does one contiguous block that large.
+- **H6 — handshake is complete.** `0xBEEF`→poll→`0xABCD` plus the config write to
+  `0x101004fd00` and status read at `0x101004fe00` are the whole boot protocol;
+  we may be missing the config-element step to `0x10100410c0` or MPU
+  version-gating. *Test:* cold boot reaches ready without it.
+- **H7 — blobs usable as-is.** `firmware.bin`/`config.bin` pass the device's
+  `damage()`/CRC and `config version 0x3` checks unmodified from this package.
+  Holds only while we never alter the bytes.
+- **H8 — polling == MSI completion.** Channel status bits[6:5] reach done
+  regardless of whether MSI is armed, so the poll loop is valid before Phase 4.
+  Some DW eDMA configs only update status via the LL/interrupt path. *Test:*
+  the poll returns done on real transfers.
+- **H9 — family compatibility.** `1F2E:00A1/00B1` and `16C3:ABCD` share the
+  00C1 register/firmware interface (only 00C1 ships here). Assumed, not seen.
+
+## 13. Hardware-confirmed: BAR layout + RISC-V MPU (2026-10-17)
+
+The card is present on the dev host (`04:00.0`, `1f2e:00c1` rev 01), so two
+things are now confirmed against real silicon rather than inferred.
+
+### 13.1 H1 confirmed — BAR layout (`lspci -vv`)
+```
+Region 0: Memory at 6208000000 (64-bit, prefetchable)     [size=128M]  -> BAR0 SRAM/mem
+Region 2: Memory at   84800000 (64-bit, non-prefetchable) [size=2M]    -> BAR2 eDMA
+Region 4: Memory at   84400000 (64-bit, non-prefetchable) [size=4M]    -> BAR4 MPU/ctrl
+```
+Matches the driver's `RPP_BAR_MEM=0 / EDMA=2 / CTRL=4` exactly. BAR2 is 2 MB, so
+the Small-Bar flag (eDMA window == `0x200000`) reads **1** on this board — the
+hardcoded `0` the driver shipped with was wrong; the Phase-1 fix is correct.
+All three BARs are 64-bit (each consumes two config slots), which is why Linux
+BAR#0/2/4 line up with the Windows enumeration slots 0/1/2.
+
+### 13.2 MPU is a RISC-V core (RV64IMC + Zicsr, machine mode) — disassembled
+The `firmware.bin` payload (after the 0x40 blob header) is a 16-byte load
+sub-header — `[0]=code size`, `[4]=0xFCD8`, `[8..F]=0x1010100000` (ICCM dest) —
+followed at payload+0x10 by RISC-V machine code. Disassembled (`llvm-mc
+--triple=riscv64 --mattr=+m,+a,+f,+d,+c`), the entry is a textbook crt0 boot stub:
+
+```
+lui  a0,0x26 ; li a1,0xFF ; sw a1,0(a0) ; sw a1,4(a0)   ; mark 0xFF @ 0x26000
+auipc sp,.. ; addi sp,..                                 ; init stack pointer
+auipc gp,.. ; addi gp,..                                 ; init global pointer
+auipc a0,.. ; csrw mtvec,a0                              ; set M-mode trap vector
+lui  a0,0x26 ; li a1,0xFE ; sw a1,0(a0)                  ; mark 0xFE
+<lw/sw loop>                                             ; copy .data (LMA->VMA)
+<li 0; sw loop>                                          ; zero .bss
+lui  a0,0x26 ; li a1,0xFD ; sw a1,0(a0)                  ; mark 0xFD
+j    main
+```
+
+Confirmations:
+- **It is RISC-V, not CISC and not a PLA/FPGA fabric.** We load an *instruction
+  stream* (`lui/auipc/csrw/lw/sw/beq`) into ICCM and run it on a fixed CPU core;
+  there is no logic bitstream. `csrw mtvec` is a RISC-V M-mode control register,
+  so the ISA is certain. Observed opcodes: RV64 base I (`addiw`/`zext.b` prove
+  64-bit), **M** (147 `mul`/`div`/`rem` across the body), **C** (compressed),
+  **Zicsr** (`csrw`). No atomics (A), no vector (V); apparent F/D float ops are
+  all in the `.rodata`/`.data` tail (decode noise), so the exercised ISA is
+  **RV64IMC**, integer-only — a microcontroller-class profile, not full "G".
+  The NPU tensor datapath is not a RISC-V ISA; it is driven via MMIO
+  command/descriptor registers (eDMA + mailbox), not custom opcodes.
+- The `0x26000` progress markers (`0xFF`→`0xFE`→`0xFD`) are written to the MPU
+  status register the host reads at device addr `0x1010026000` on boot timeout
+  (§4) — host and firmware agree on that register's purpose.
+- The accelerator is thus a **software-programmable RISC-V control core** plus a
+  fixed NPU datapath; "programmable" here means *runs software*, not
+  *reconfigurable logic* like a PLA.
+
+## 14. Userspace compute / bulk-DMA ABI (OUT_DIRECT path)
+
+Decoded the two METHOD_OUT_DIRECT DMA ioctls `0x22e45e` (0x917) and `0x22e462`
+(0x918) — handlers `FUN_14001ffac` / `FUN_140020898` in `rpp_cdev_ctrl.c`. These
+are the host⇄device bulk data path an application uses to feed/collect NPU data.
+
+Both take the 0x40 `rpp_dma_xfer` descriptor as the IRP **input** buffer and the
+user data buffer as the **output** MDL. Fields actually read:
+
+| Offset | Field | Check |
+|---|---|---|
+| `+0x04` | transfer size | ≤ `0x4000000` (64 MB) |
+| `+0x08` | host offset | used only in one "mode" |
+| `+0x18` | device address | ≤ `0x20000000` (512 MB) |
+| `+0x20` | **user buffer pointer** | (not `+0x10` — see §10.4) |
+| `+0x38` | mode | must be `2` or `3` |
+
+Per-call flow (WDF, maps cleanly to Linux):
+1. Validate size / dev_addr / mode as above.
+2. **Device-ready gate**: read 4 bytes of PCIe status (`FUN_14000593c`), require
+   bits `&6` set and `!= 0xffffffff`; on fail clear devext `+0xf78` bit0 (the
+   firmware-ready flag) and abort. → Linux: check link/`ready_flags` before DMA.
+3. Take a per-direction, per-mode wait-lock; init a **DMA transaction over the
+   user MDL** (`WdfDmaTransactionInitializeUsingRequest`, program routine
+   `FUN_140003220` for 0x917, `FUN_140003570` for 0x918), execute, wait for the
+   completion event, delete the transaction, release the lock.
+
+Key points for the Linux port:
+- The real path is **zero-copy over the user pages** (MDL), not a bounce buffer.
+  The current `rpp_cdev.c` `vmalloc`+copy is a functional stand-in; the faithful
+  implementation is `get_user_pages` + `dma_map_sg` feeding the eDMA (Phase 5).
+- **0x917 = H2D (write)**, **0x918 = D2H (read)** — two program routines, matching
+  the driver's `RPP_IOCTL_DMA_WRITE`/`_READ`. The exact direction bit to the eDMA
+  is set inside the two program callbacks (`FUN_140003220`/`FUN_140003570`), which
+  feed `rpp_mpu_xfer`'s engine selection (verified in §11).
+- "mode 2" vs "mode 3" select **distinct DMA-transaction contexts** (separate
+  devext lock/transaction handles per direction+mode, around `+0xdd8..+0xf28`;
+  cf. §8). Likely a two-slot pipeline (ping/pong) rather than two meanings — the
+  Linux driver can start with a single context per direction and add the second
+  only if throughput needs it.
+- Every transfer is still bounded by the §11 single-block eDMA primitive
+  (≤ 64 MB, SAR/DAR direct, doorbell), so no linked-list is needed for this path.
+
+## 15. eDMA register base + interrupt facts (RppInitializeDMA, FUN_140023508)
+
+**Critical: the eDMA register block is NOT at a BAR base.** `RppInitializeDMA`
+computes the HAL base (devext `+0x128`, which every DW_EDMA_* offset in §6/§11 is
+relative to) as:
+
+```
+small-bar (devext+0x98 set, i.e. BAR2 len == 0x200000):  slot2_VA(BAR4) - 0x7000000 + 0x7380000  = BAR4 + 0x380000
+normal-bar:                                              slot1_VA(BAR2)             + 0x7380000  = BAR2 + 0x7380000
+```
+
+The device's eDMA block sits at device-physical `0x7380000`; a normal-bar board
+exposes that whole aperture through a large BAR2, while a small-bar board maps a
+4 MB window (BAR4) covering `0x7000000..0x7400000`, so the block appears at
+`BAR4 + 0x380000`. **This card is small-bar** (BAR2 = 2 MB, §13.1), so eDMA regs
+are at **BAR4 + 0x380000**.
+
+Driver impact (fixed): `rpp_edma.c` used `rdev->bar2 + off`, which on this
+hardware pointed at the wrong BAR — all eDMA MMIO (firmware load, every DMA)
+would have missed. Now `rdev->edma` is computed in probe (`RPP_EDMA_OFF_SMALL`/
+`_NORMAL`) and all accessors use it.
+
+Other facts from this function:
+- **Interrupt clear** (the "clear PCIe DMA interrupt" path, `FUN_1400050d8`):
+  write `0xf000f` to eDMA base `+0x58` (`WRITE_INT_CLEAR`) and `+0xac`
+  (`READ_INT_CLEAR`). `0xf000f` = done bits[3:0] + abort bits[16:19], 4 channels.
+  With INT_STATUS at `+0x4C`/`+0xA0` (§6) this is enough for a safe ISR ack.
+- **MSI**: reads the PCIe MSI capability (cfg offset `0x78`), derives the enabled
+  message count, and programs multi-message address masks at devext `+0xd50`
+  (read engine) / `+0xd58` (write engine) with values `0x80/0xfe000000` …
+  `0x1000/0xfff00000` for 1..32 messages. This is the IMWR→MSI target setup a
+  full Phase 4 needs.
+- **DMA bookkeeping**: max single transfer = min(BAR0 len, `0x4000000`) = 64 MB;
+  a 0x10000-byte scratch window at BAR0 `+0x10000` (devext `+0x8f8`).
+
+**Phase 4 status:** ack offsets (`+0x58`/`+0xac`/`0xf000f`) and status offsets
+(`+0x4C`/`+0xA0`) are now verified, so an IRQ handler can be written safely. The
+IMWR→MSI target programming (devext `+0xd50..+0xd5c` masks) remains to wire up at
+bring-up, since the exact per-channel IMWR writes depend on the kernel-assigned
+MSI message address.

@@ -1,0 +1,63 @@
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void put(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY);
+	if (fd >= 0) { write(fd, val, strlen(val)); close(fd); }
+}
+
+/* Module params come from the kernel cmdline: rpp_params=a=1,b=2 (commas -> spaces) */
+static void get_params(char *out, size_t n)
+{
+	char buf[2048] = "";
+	char *p;
+	int fd = open("/proc/cmdline", O_RDONLY);
+	out[0] = 0;
+	if (fd < 0) return;
+	read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	p = strstr(buf, "rpp_params=");
+	if (!p) return;
+	p += strlen("rpp_params=");
+	for (size_t i = 0; i + 1 < n && p[i] && p[i] != ' ' && p[i] != '\n'; i++) {
+		out[i] = p[i] == ',' ? ' ' : p[i];
+		out[i + 1] = 0;
+	}
+}
+
+int main(void)
+{
+	char params[256];
+	mount("proc", "/proc", "proc", 0, NULL);
+	mount("sysfs", "/sys", "sysfs", 0, NULL);
+	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	put("/proc/sys/kernel/printk", "8 4 1 7\n");
+
+	puts("[init] loading /rpp.ko");
+	int fd = open("/rpp.ko", O_RDONLY);
+	if (fd < 0 || (get_params(params, sizeof(params)), syscall(SYS_finit_module, fd, params, 0))) {
+		perror("[init] finit_module");
+	} else {
+		puts("[init] module loaded");
+		sleep(1);
+		if (fork() == 0) {
+			execl("/rpp_test", "rpp_test", NULL);
+			perror("[init] exec rpp_test");
+			_exit(1);
+		}
+		wait(NULL);
+	}
+	puts("[init] done, powering off");
+	sync();
+	reboot(RB_POWER_OFF);
+	for (;;) pause();
+}
