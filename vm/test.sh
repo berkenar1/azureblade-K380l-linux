@@ -45,8 +45,14 @@ if [ $CARD = 1 ]; then
 	[ $EUID = 0 ] || { echo "--card needs sudo"; exit 2; }
 	echo "== binding $BDF to vfio-pci"
 	modprobe vfio-pci
+	if [ -e /sys/bus/pci/devices/$BDF/driver ]; then
+		DRV=$(basename "$(readlink /sys/bus/pci/devices/$BDF/driver)")
+		[ "$DRV" = rpp ] && { echo "== unloading host rpp module"; rmmod rpp || exit 2; }
+		[ -e /sys/bus/pci/devices/$BDF/driver ] && echo $BDF > /sys/bus/pci/devices/$BDF/driver/unbind
+	fi
 	echo vfio-pci > /sys/bus/pci/devices/$BDF/driver_override
 	echo $BDF > /sys/bus/pci/drivers_probe
+	[ "$(basename "$(readlink /sys/bus/pci/devices/$BDF/driver)")" = vfio-pci ] || { echo "vfio-pci did not bind $BDF"; exit 2; }
 	trap 'echo "" > /sys/bus/pci/devices/$BDF/driver_override; echo $BDF > /sys/bus/pci/devices/$BDF/driver/unbind 2>/dev/null; echo $BDF > /sys/bus/pci/drivers_probe 2>/dev/null' EXIT
 	QARGS+=(-device vfio-pci,host=$BDF)
 fi
