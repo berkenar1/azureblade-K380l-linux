@@ -40,20 +40,34 @@ struct rpp_hw_params {
 	} data;
 };
 
+/*
+ * 0x90f/0x910 (zero-copy) and 0x917/0x918 (bounce) descriptor. Field names
+ * and offsets from the Windows debug string "mode size host_offset host_addr
+ * dev_offset dev_addr chan mem_size" and the loads in FUN_140021938/21188.
+ *
+ *   host buffer   host_addr + host_offset, size bytes; it must lie inside
+ *                 [host_addr, host_addr + mem_size). mem_size 0 = just enough.
+ *   device range  zero-copy: dev_addr + dev_offset; bounce: dev_addr
+ *                 (Windows ignores dev_offset on 0x917/0x918).
+ */
 struct rpp_dma_xfer {
-	__u32 flags;
-	__u32 size;
-	__u32 host_offset;
-	__u32 reserved1;
-	__u64 host_addr;
-	__u64 dev_addr;
-	__u32 reserved2;
-	__u32 mem_size;
-	__u64 reserved3;
-	__u8  mode;		/* Windows: +0x38 must be 2 or 3; unused on Linux */
-	__u8  channel;
-	__u8  pad[14];
+	__u8  mode;		/* +0x00 logged only */
+	__u8  pad0[3];
+	__u32 size;		/* +0x04 <= 0x04000000 */
+	__u32 host_offset;	/* +0x08 */
+	__u32 pad1;
+	__u64 host_addr;	/* +0x10 user virtual address */
+	__u64 mem_size;		/* +0x18 <= 0x20000000 (Windows MDL length) */
+	__u64 reserved;		/* +0x20 Windows stores its MDL here; ignored */
+	__u32 dev_offset;	/* +0x28 */
+	__u32 pad2;
+	__u64 dev_addr;		/* +0x30 */
+	__u8  chan;		/* +0x38 0x917/0x918: must be 2 or 3 */
+	__u8  pad3[7];
 };
+#define RPP_XFER_MAX_MEM	0x20000000u	/* mem_size limit */
+#define RPP_XFER_CHAN_A		2
+#define RPP_XFER_CHAN_B		3
 
 /*
  * 0x90a / 0x90b: completion events. Windows takes an event HANDLE; Linux takes
@@ -115,6 +129,14 @@ struct rpp_set_param {
 RPP_ABI_ASSERT(rpp_bar_map, 0x28);
 RPP_ABI_ASSERT(rpp_hw_params, 0x88);
 RPP_ABI_ASSERT(rpp_dma_xfer, 0x40);
+#define RPP_ABI_OFF(t, f, n) static_assert(__builtin_offsetof(struct t, f) == (n), #t "." #f)
+RPP_ABI_OFF(rpp_dma_xfer, size, 0x04);
+RPP_ABI_OFF(rpp_dma_xfer, host_offset, 0x08);
+RPP_ABI_OFF(rpp_dma_xfer, host_addr, 0x10);
+RPP_ABI_OFF(rpp_dma_xfer, mem_size, 0x18);
+RPP_ABI_OFF(rpp_dma_xfer, dev_offset, 0x28);
+RPP_ABI_OFF(rpp_dma_xfer, dev_addr, 0x30);
+RPP_ABI_OFF(rpp_dma_xfer, chan, 0x38);
 RPP_ABI_ASSERT(rpp_msg, 0x40);
 RPP_ABI_ASSERT(rpp_set_param, 0x88);
 RPP_ABI_ASSERT(rpp_event_reg, 0x10);

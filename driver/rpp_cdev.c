@@ -17,6 +17,7 @@
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
+#include <linux/overflow.h>
 
 void rpp_dev_free(struct kref *ref);	/* rpp_main.c */
 
@@ -114,22 +115,48 @@ out:
 	return ret;
 }
 
+/*
+ * Shared descriptor validation. Returns the device address and the user
+ * address of the first byte. Windows limits: size <= 0x04000000, mem_size
+ * <= 0x20000000, the host span must fall inside the locked [host_addr,
+ * host_addr + mem_size) (FUN_140003220 fails otherwise). mem_size 0 means
+ * "exactly the span" (Linux convenience). The bounce ioctls also require
+ * chan 2 or 3 and, like Windows, ignore dev_offset.
+ */
+int rpp_xfer_check(const struct rpp_dma_xfer *x, bool zc, u64 *dev, u64 *host)
+{
+	u64 span = (u64)x->host_offset + x->size;
+	u64 d = x->dev_addr;
+
+	if (!x->size || x->size > DW_EDMA_MAX_XFER)
+		return -EINVAL;
+	if (x->mem_size > RPP_XFER_MAX_MEM || (x->mem_size && span > x->mem_size))
+		return -EINVAL;
+	if (!zc && x->chan != RPP_XFER_CHAN_A && x->chan != RPP_XFER_CHAN_B)
+		return -EINVAL;
+	if (zc && check_add_overflow(d, (u64)x->dev_offset, &d))
+		return -EINVAL;
+	if (d + x->size < d || x->host_addr + span < x->host_addr)
+		return -EINVAL;
+	*dev = d;
+	*host = x->host_addr + x->host_offset;
+	return 0;
+}
+
 static long rpp_ioctl_dma(struct rpp_dev *rdev, void __user *uarg, int dir)
 {
 	struct rpp_dma_xfer xfer;
 	void __user *ubuf;
 	void *kbuf;
+	u64 dev, host;
 	int ret;
 
 	if (copy_from_user(&xfer, uarg, sizeof(xfer)))
 		return -EFAULT;
-	if (!xfer.size || xfer.size > DW_EDMA_MAX_XFER)
-		return -EINVAL;
-	/* FUN_14001ffac/20898: transfers stay inside the device window */
-	if (xfer.dev_addr >= RPP_DMA_DEV_LIMIT ||
-	    xfer.size > RPP_DMA_DEV_LIMIT - xfer.dev_addr)
-		return -EINVAL;
-	ubuf = u64_to_user_ptr(xfer.host_addr);
+	ret = rpp_xfer_check(&xfer, false, &dev, &host);
+	if (ret)
+		return ret;
+	ubuf = u64_to_user_ptr(host);
 
 	kbuf = kvmalloc(xfer.size, GFP_KERNEL);
 	if (!kbuf)
@@ -137,10 +164,10 @@ static long rpp_ioctl_dma(struct rpp_dev *rdev, void __user *uarg, int dir)
 
 	if (dir == RPP_XFER_WRITE) {
 		ret = copy_from_user(kbuf, ubuf, xfer.size) ? -EFAULT :
-		      rpp_mpu_xfer(rdev, xfer.dev_addr, kbuf, xfer.size,
+		      rpp_mpu_xfer(rdev, dev, kbuf, xfer.size,
 				   RPP_XFER_WRITE, 5000);
 	} else {
-		ret = rpp_mpu_xfer(rdev, xfer.dev_addr, kbuf, xfer.size,
+		ret = rpp_mpu_xfer(rdev, dev, kbuf, xfer.size,
 				   RPP_XFER_READ, 5000);
 		if (!ret && copy_to_user(ubuf, kbuf, xfer.size))
 			ret = -EFAULT;

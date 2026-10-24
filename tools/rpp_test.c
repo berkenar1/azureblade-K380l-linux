@@ -142,8 +142,8 @@ int main(int argc, char *argv[])
 
 			for (uint32_t i = 0; i < n; i++)
 				out[i] = (uint8_t)(i * 31 + s * 7 + 0x5a);
-			struct rpp_dma_xfer w = { .size = n, .host_addr = (uintptr_t)out, .dev_addr = dev };
-			struct rpp_dma_xfer r = { .size = n, .host_addr = (uintptr_t)in, .dev_addr = dev };
+			struct rpp_dma_xfer w = { .size = n, .host_addr = (uintptr_t)out, .dev_addr = dev, .chan = RPP_XFER_CHAN_A };
+			struct rpp_dma_xfer r = { .size = n, .host_addr = (uintptr_t)in, .dev_addr = dev, .chan = RPP_XFER_CHAN_A };
 
 			if (ioctl(fd, RPP_IOCTL_DMA_WRITE, &w)) {
 				printf("[-] DMA write %u B: %s\n", n, strerror(errno));

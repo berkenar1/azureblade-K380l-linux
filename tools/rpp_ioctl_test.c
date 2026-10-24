@@ -23,7 +23,19 @@ static int fd, fails, passes;
 
 static int xfer(unsigned long cmd, void *buf, uint32_t n, uint64_t dev)
 {
-	struct rpp_dma_xfer x = { .size = n, .host_addr = (uintptr_t)buf, .dev_addr = dev };
+	struct rpp_dma_xfer x = { .size = n, .host_addr = (uintptr_t)buf, .dev_addr = dev,
+				  .chan = RPP_XFER_CHAN_A };
+
+	return ioctl(fd, cmd, &x);
+}
+
+/* full descriptor: host base + offset, window size, device base + offset, chan */
+static int xfer2(unsigned long cmd, void *base, uint32_t hoff, uint64_t mem, uint32_t n,
+		 uint64_t dev, uint32_t doff, uint8_t chan)
+{
+	struct rpp_dma_xfer x = { .size = n, .host_addr = (uintptr_t)base, .host_offset = hoff,
+				  .mem_size = mem, .dev_addr = dev, .dev_offset = doff,
+				  .chan = chan };
 
 	return ioctl(fd, cmd, &x);
 }
@@ -90,10 +102,27 @@ int main(int argc, char **argv)
 		CASE("zc: size 0 -> EINVAL", xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 0, 0) && errno == EINVAL);
 		CASE("zc: size > 64 MiB (0x04000000) -> EINVAL",
 		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 0x4000001, 0) && errno == EINVAL);
-		CASE("zc: dev_addr at 0x20000000 threshold -> EINVAL",
-		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 16, 0x20000000) && errno == EINVAL);
-		CASE("zc: dev window overflow -> EINVAL",
-		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 32, 0x20000000 - 16) && errno == EINVAL);
+		CASE("dev address overflow (u64 wrap) -> EINVAL",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 32, ~0ull - 16) && errno == EINVAL);
+		CASE("zc: dev_addr + dev_offset wrap -> EINVAL",
+		     xfer2(RPP_IOCTL_DMA_WRITE_ZC, a, 0, 0, 16, ~0ull - 4, 8, 2) && errno == EINVAL);
+		CASE("mem_size > 0x20000000 -> EINVAL",
+		     xfer2(RPP_IOCTL_DMA_WRITE_ZC, a, 0, 0x20000001, 16, 0, 0, 2) && errno == EINVAL);
+		CASE("host_offset + size beyond mem_size -> EINVAL",
+		     xfer2(RPP_IOCTL_DMA_WRITE_ZC, a, 100, 110, 16, 0, 0, 2) && errno == EINVAL);
+		CASE("bounce: chan 0 rejected (Windows needs 2 or 3)",
+		     xfer2(RPP_IOCTL_DMA_WRITE, a, 0, 0, 16, 0, 0, 0) && errno == EINVAL);
+		CASE("bounce: chan 3 accepted",
+		     !xfer2(RPP_IOCTL_DMA_WRITE, a, 0, 0, 16, 0x5000, 0, 3));
+		/* zc: device side is dev_addr + dev_offset; host side host_addr + host_offset */
+		CASE("zc: dev_offset and host_offset both applied",
+		     !xfer2(RPP_IOCTL_DMA_WRITE_ZC, a, 40, 40 + 300, 300, 0x60000, 0x123, 0) &&
+		     !(memset(b, 0, 300), xfer(RPP_IOCTL_DMA_READ, b, 300, 0x60123)) &&
+		     !memcmp(a + 40, b, 300));
+		CASE("bounce: dev_offset ignored like Windows, host_offset applied",
+		     !xfer2(RPP_IOCTL_DMA_WRITE, a, 7, 0, 64, 0x70000, 0x999, 2) &&
+		     !(memset(b, 0, 64), xfer2(RPP_IOCTL_DMA_READ_ZC, b, 0, 0, 64, 0x70000, 0, 0)) &&
+		     !memcmp(a + 7, b, 64));
 		CASE("zc: NULL host buffer -> EFAULT",
 		     xfer(RPP_IOCTL_DMA_WRITE_ZC, NULL, 64, 0) && errno == EFAULT);
 		CASE("zc: kernel address -> EFAULT",
@@ -121,7 +150,8 @@ int main(int argc, char **argv)
 		for (i = 0; i < 200; i++) {
 			xfer(RPP_IOCTL_DMA_WRITE_ZC, c, 64 * pg, 0);
 			xfer(RPP_IOCTL_DMA_READ_ZC, c + 1, 64 * pg - 2, 0);
-			xfer(RPP_IOCTL_DMA_WRITE_ZC, c, 16, 0x10000000ull * 3);	/* rejected */
+			xfer2(RPP_IOCTL_DMA_WRITE_ZC, c, 0, 0x20000001, 16, 0, 0, 0);	/* rejected */
+			xfer2(RPP_IOCTL_DMA_WRITE_ZC, NULL, 0, 0, 64 * pg, 0, 0, 0);	/* EFAULT */
 		}
 		long long da = vmstat("nr_foll_pin_acquired") - a0;
 		long long dr = vmstat("nr_foll_pin_released") - r0;

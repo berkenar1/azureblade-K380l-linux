@@ -495,8 +495,8 @@ long rpp_ioctl_get_msg(struct rpp_dev *rdev, void __user *uarg)
 /*
  * 0x90f / 0x910: DMA straight to/from the caller's pages (Windows locks an
  * MDL and programs one eDMA block per scatter-gather element). The user
- * buffer is host_addr + host_offset, size bytes; the device range must end at
- * or below RPP_DMA_DEV_LIMIT (0x20000000).
+ * buffer is host_addr + host_offset, size bytes; the device side starts at
+ * dev_addr + dev_offset (FUN_140003810/3c60). See rpp_xfer_check().
  */
 long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir)
 {
@@ -508,19 +508,18 @@ long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir)
 	struct page **pages;
 	unsigned long start, first;
 	unsigned int npages, i;
-	u64 dev;
+	u64 dev, host;
 	int pinned, ret;
 
 	if (copy_from_user(&x, uarg, sizeof(x)))
 		return -EFAULT;
-	if (!x.size || x.size > DW_EDMA_MAX_XFER)
-		return -EINVAL;
-	if (x.dev_addr >= RPP_DMA_DEV_LIMIT || x.size > RPP_DMA_DEV_LIMIT - x.dev_addr)
-		return -EINVAL;
+	ret = rpp_xfer_check(&x, true, &dev, &host);
+	if (ret)
+		return ret;
 	if (!(rdev->ready_flags & RPP_READY_LINK))
 		return -ENODEV;
 
-	start = (unsigned long)x.host_addr + x.host_offset;
+	start = host;
 	first = start & PAGE_MASK;
 	npages = DIV_ROUND_UP(start + x.size - first, PAGE_SIZE);
 	pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
@@ -539,7 +538,6 @@ long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir)
 	if (ret)
 		goto free_sg;
 
-	dev = x.dev_addr;
 	mutex_lock(&rdev->xfer_lock[engine]);
 	for_each_sgtable_dma_sg(&sgt, sg, i) {
 		dma_addr_t h = sg_dma_address(sg);

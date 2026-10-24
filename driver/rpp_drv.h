@@ -151,12 +151,12 @@
 #define RPP_FW_TRIGGER_BOOT	0xBEEF
 
 /*
- * Device-address threshold for the bulk DMA ioctls (FUN_14001ffac/20898).
- * Windows only rejects a start address > 0x20000000 and does not check the
- * end. This driver is stricter: [dev_addr, dev_addr + size) must lie below it.
- * Not established as the size of a real device memory region.
+ * Bulk DMA descriptor checks (FUN_14001ffac/20898/21938/21188). Windows
+ * checks size <= 0x04000000 and mem_size (+0x18) <= 0x20000000; it has no
+ * device-address limit. See rpp_xfer_check().
  */
-#define RPP_DMA_DEV_LIMIT	((u64)SZ_512M)	/* 0x20000000 */
+struct rpp_dma_xfer;
+int rpp_xfer_check(const struct rpp_dma_xfer *x, bool zc, u64 *dev, u64 *host);
 
 /* ---- devext+0xf78 flags */
 #define RPP_READY_LINK		BIT(0)	/* PCIe link/command register sane */
