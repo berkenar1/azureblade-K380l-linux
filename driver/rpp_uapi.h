@@ -55,7 +55,54 @@ struct rpp_dma_xfer {
 	__u8  pad[6];
 };
 
+/*
+ * 0x90a / 0x90b: completion events. Windows takes an event HANDLE; Linux takes
+ * an eventfd. index 0 fires on every eDMA completion, index 1 on every MPU
+ * message (see RPP_IOCTL_GET_MSG). Indices 2..15 are accepted, never fired.
+ */
+struct rpp_event_reg {
+	__s32 eventfd;		/* ignored for UNREGISTER */
+	__u8  index;		/* 0..15 */
+	__u8  pad[3];
+	__u64 reserved;
+};
+#define RPP_EVENT_DMA_DONE	0
+#define RPP_EVENT_MPU_MSG	1
+#define RPP_EVENT_MAX		16
+
+/* 0x90e: one MPU message, built in the vector-1 ISR (FUN_14000b1c0) */
+struct rpp_msg {
+	__u32 zero;
+	__u32 status;		/* BAR2 + 0x8016c ("0x208016c") */
+	__u32 payload_off;	/* BAR2 + 0x80170: BAR0 offset of payload */
+	__u32 pad0;
+	__u32 payload[8];	/* 32 bytes from BAR0 + payload_off */
+	__u64 timestamp_ns;	/* CLOCK_REALTIME (Windows: 100 ns FILETIME) */
+	__u64 pad1;
+};
+
+/* 0x914: settings (FUN_14001fd1c), 0x88 bytes */
+#define RPP_PARAM_POWER		0x10000	/* arg[0]: 0 = low power, 1 = active */
+#define RPP_PARAM_FREQ		0x20000	/* arg[0]: work mode / freq selector */
+#define RPP_PARAM_IDLE		0x30000	/* arg[0]: 0 = forbid idle, 1 = allow */
+#define RPP_PARAM_NOP		0x7fff0000
+struct rpp_set_param {
+	__u64 selector;
+	__u32 arg[2];
+	__u8  pad[0x78];
+};
+
+/* hw_param subcmds 6 / 7 report the RPP_PARAM_POWER / RPP_PARAM_FREQ state */
+
 #define RPP_IOCTL_PING		_IO(RPP_IOCTL_MAGIC, 0x00)
+#define RPP_IOCTL_REG_EVENT	_IOW(RPP_IOCTL_MAGIC, 0x0a, struct rpp_event_reg)
+#define RPP_IOCTL_UNREG_EVENT	_IOW(RPP_IOCTL_MAGIC, 0x0b, struct rpp_event_reg)
+#define RPP_IOCTL_GET_MSG	_IOR(RPP_IOCTL_MAGIC, 0x0e, struct rpp_msg)
+#define RPP_IOCTL_DMA_WRITE_ZC	_IOW(RPP_IOCTL_MAGIC, 0x0f, struct rpp_dma_xfer)
+#define RPP_IOCTL_DMA_READ_ZC	_IOW(RPP_IOCTL_MAGIC, 0x10, struct rpp_dma_xfer)
+#define RPP_IOCTL_SET_PARAM	_IOW(RPP_IOCTL_MAGIC, 0x14, struct rpp_set_param)
+#define RPP_IOCTL_RELEASE	_IO(RPP_IOCTL_MAGIC, 0x15)
+#define RPP_IOCTL_ACQUIRE	_IO(RPP_IOCTL_MAGIC, 0x16)
 #define RPP_IOCTL_MAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x01, struct rpp_bar_map)
 #define RPP_IOCTL_GET_HW_PARAM	_IOWR(RPP_IOCTL_MAGIC, 0x02, struct rpp_hw_params)
 #define RPP_IOCTL_UNMAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x03, struct rpp_bar_map)

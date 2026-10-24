@@ -14,55 +14,9 @@
 #include <sys/mman.h>
 #include <errno.h>
 
-#define RPP_IOCTL_MAGIC		0x22
-
-struct rpp_bar_map {
-	uint8_t  status;
-	uint8_t  bar_index;
-	uint16_t reserved;
-	uint32_t length;
-	uint64_t phys_addr;
-	uint64_t kern_va;
-	uint64_t user_va;
-	uint64_t handle;
-};
-
-struct rpp_hw_params {
-	uint64_t subcmd;
-	union {
-		char bdf[64];
-		uint64_t bar_sizes[6];
-		uint64_t mpu_version_block[8];
-		struct {
-			uint64_t pcie_link_status;
-			uint64_t ready_flags;
-			uint64_t dma_info;
-		} caps;
-		uint64_t raw[16];
-	} data;
-};
-
-struct rpp_dma_xfer {
-	uint32_t flags;
-	uint32_t size;
-	uint32_t host_offset;
-	uint32_t reserved1;
-	uint64_t host_addr;
-	uint64_t dev_addr;
-	uint32_t reserved2;
-	uint32_t mem_size;
-	uint64_t reserved3;
-	uint8_t  mode;
-	uint8_t  channel;
-	uint8_t  pad[6];
-};
-
-#define RPP_IOCTL_PING		_IO(RPP_IOCTL_MAGIC, 0x00)
-#define RPP_IOCTL_MAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x01, struct rpp_bar_map)
-#define RPP_IOCTL_GET_HW_PARAM	_IOWR(RPP_IOCTL_MAGIC, 0x02, struct rpp_hw_params)
-#define RPP_IOCTL_UNMAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x03, struct rpp_bar_map)
-#define RPP_IOCTL_DMA_WRITE	_IOW(RPP_IOCTL_MAGIC, 0x17, struct rpp_dma_xfer)
-#define RPP_IOCTL_DMA_READ	_IOWR(RPP_IOCTL_MAGIC, 0x18, struct rpp_dma_xfer)
+#include <sys/eventfd.h>
+#include <poll.h>
+#include "../driver/rpp_uapi.h"
 
 int main(int argc, char *argv[])
 {
@@ -109,9 +63,9 @@ int main(int argc, char *argv[])
 		struct rpp_hw_params params = { .subcmd = 4 };
 		ret = ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &params);
 		if (ret == 0) {
-			printf("[+] BAR 0 (Memory) size: %" PRIu64 " MB\n", params.data.bar_sizes[0] >> 20);
-			printf("[+] BAR 2 (eDMA)   size: %" PRIu64 " KB\n", params.data.bar_sizes[2] >> 10);
-			printf("[+] BAR 4 (Ctrl)   size: %" PRIu64 " KB\n", params.data.bar_sizes[4] >> 10);
+			printf("[+] BAR 0 (Memory) size: %llu MB\n", params.data.bar_sizes[0] >> 20);
+			printf("[+] BAR 2 (eDMA)   size: %llu KB\n", params.data.bar_sizes[2] >> 10);
+			printf("[+] BAR 4 (Ctrl)   size: %llu KB\n", params.data.bar_sizes[4] >> 10);
 		} else {
 			perror("ioctl GET_HW_PARAM BAR sizes");
 		}
@@ -124,7 +78,7 @@ int main(int argc, char *argv[])
 		if (ret == 0) {
 			uint32_t wr_ch = params.data.caps.dma_info & 0xffff;
 			uint32_t rd_ch = (params.data.caps.dma_info >> 16) & 0xffff;
-			printf("[+] Ready Flags: 0x%" PRIx64 " (bit 0 = firmware online)\n",
+			printf("[+] Ready Flags: 0x%llx (bit 0 = firmware online)\n",
 			       params.data.caps.ready_flags);
 			printf("[+] eDMA Engine: %u Write channels, %u Read channels\n",
 			       wr_ch, rd_ch);
@@ -150,7 +104,7 @@ int main(int argc, char *argv[])
 		struct rpp_bar_map map = { .bar_index = 0 };
 		ret = ioctl(fd, RPP_IOCTL_MAP_BAR, &map);
 		if (ret == 0) {
-			printf("[+] BAR 0 Physical Address: 0x%" PRIx64 " (Length: %u MB)\n",
+			printf("[+] BAR 0 Physical Address: 0x%llx (Length: %u MB)\n",
 			       map.phys_addr, map.length >> 20);
 
 			/* mmap first 4KB to verify user access */
@@ -224,6 +178,84 @@ int main(int argc, char *argv[])
 			free(in);
 		}
 		printf(fail ? "[-] DMA data path FAILED\n" : "[+] DMA data path works\n");
+	}
+
+	/* 8. power / freq state (hw_param 6/7), set_param, acquire/release */
+	{
+		struct rpp_hw_params p6 = { .subcmd = 6 }, p7 = { .subcmd = 7 };
+		struct rpp_set_param sp = { .selector = RPP_PARAM_POWER };
+		int ok = 1;
+
+		if (ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6) || ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p7))
+			ok = 0, perror("[-] hw_param 6/7");
+		else
+			printf("[+] power state %llu, freq param %#llx\n",
+			       p6.data.raw[0], p7.data.raw[0]);
+		sp.arg[0] = 0;
+		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
+			ok = 0, printf("[-] SET_PARAM power=0: %s\n", strerror(errno));
+		p6.subcmd = 6;
+		ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6);
+		if (p6.data.raw[0] != 0)
+			ok = 0, printf("[-] power state after =0 is %llu\n", p6.data.raw[0]);
+		sp.arg[0] = 1;
+		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
+			ok = 0, printf("[-] SET_PARAM power=1: %s\n", strerror(errno));
+		p6.subcmd = 6;
+		ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6);
+		if (p6.data.raw[0] != 1)
+			ok = 0, printf("[-] power state after =1 is %llu\n", p6.data.raw[0]);
+		sp.selector = RPP_PARAM_FREQ;
+		sp.arg[0] = p7.data.raw[0];
+		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
+			ok = 0, printf("[-] SET_PARAM freq=%#x: %s\n", sp.arg[0], strerror(errno));
+		if (ioctl(fd, RPP_IOCTL_RELEASE) || ioctl(fd, RPP_IOCTL_ACQUIRE))
+			ok = 0, printf("[-] RELEASE/ACQUIRE: %s\n", strerror(errno));
+		sp.selector = 0x12345;
+		if (!ioctl(fd, RPP_IOCTL_SET_PARAM, &sp) || errno != EINVAL)
+			ok = 0, printf("[-] bad selector not rejected\n");
+		printf(ok ? "[+] MPU power control works\n" : "[-] MPU power control FAILED\n");
+	}
+
+	/* 9. events (eventfd) + zero-copy DMA + message queue */
+	{
+		int efd = eventfd(0, EFD_NONBLOCK), ok = 1;
+		struct rpp_event_reg reg = { .eventfd = efd, .index = RPP_EVENT_DMA_DONE };
+		const uint32_t n = 3 * 4096 + 123;	/* unaligned, spans pages */
+		uint8_t *buf = malloc(n + 64), *out = buf + 17, *in = calloc(1, n);
+		eventfd_t cnt = 0;
+		struct rpp_msg msg;
+		int msgs = 0;
+
+		if (ioctl(fd, RPP_IOCTL_REG_EVENT, &reg))
+			ok = 0, printf("[-] REG_EVENT: %s\n", strerror(errno));
+		for (uint32_t i = 0; i < n; i++)
+			out[i] = (uint8_t)(i * 13 + 7);
+		struct rpp_dma_xfer w = { .size = n, .host_addr = (uintptr_t)out, .dev_addr = 0x2000000 };
+		struct rpp_dma_xfer r = { .size = n, .host_addr = (uintptr_t)in, .dev_addr = 0x2000000 };
+		if (ioctl(fd, RPP_IOCTL_DMA_WRITE_ZC, &w) || ioctl(fd, RPP_IOCTL_DMA_READ_ZC, &r))
+			ok = 0, printf("[-] zero-copy DMA: %s\n", strerror(errno));
+		else if (memcmp(out, in, n))
+			ok = 0, printf("[-] zero-copy DMA round-trip MISMATCH\n");
+		else
+			printf("[+] zero-copy DMA round-trip %u B (unaligned) OK\n", n);
+		if (read(efd, &cnt, sizeof(cnt)) != sizeof(cnt) || cnt < 2)
+			ok = 0, printf("[-] DMA-done eventfd count %llu (want >= 2)\n", (unsigned long long)cnt);
+		else
+			printf("[+] DMA-done eventfd fired %llu times\n", (unsigned long long)cnt);
+		if (ioctl(fd, RPP_IOCTL_UNREG_EVENT, &reg))
+			ok = 0, printf("[-] UNREG_EVENT: %s\n", strerror(errno));
+		if (!ioctl(fd, RPP_IOCTL_UNREG_EVENT, &reg) || errno != ENOENT)
+			ok = 0, printf("[-] double UNREG not rejected\n");
+		while (!ioctl(fd, RPP_IOCTL_GET_MSG, &msg) && msgs < 64)
+			msgs++;
+		if (errno != EAGAIN)
+			ok = 0, printf("[-] GET_MSG: %s\n", strerror(errno));
+		printf("[+] MPU message queue: %d pending\n", msgs);
+		printf(ok ? "[+] events and zero-copy DMA work\n" : "[-] events / zero-copy FAILED\n");
+		close(efd);
+		free(buf);
+		free(in);
 	}
 
 	printf("\n[+] Verification completed successfully.\n");

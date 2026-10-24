@@ -73,7 +73,10 @@ if [ $CARD = 1 ]; then
 	grep -q '/dev/rpp[0-9]* ready' "$LOG" || bad "probe did not complete"
 	grep -q 'MPU firmware booted\|already loaded' "$LOG" || echo "NOTE: MPU not reported booted (not necessarily a failure)"
 	grep -q 'DMA data path works' "$LOG" || bad "DMA round-trip failed"
+	grep -q 'MPU power control works' "$LOG" || bad "MPU power control (0x914/0x915/0x916) failed"
+	grep -q 'events and zero-copy DMA work' "$LOG" || bad "events / zero-copy DMA (0x90a/b/e/f/0x910) failed"
 fi
-grep -E 'rpp|\[init\]|eDMA|MPU|DMA|BAR0' "$LOG" | tail -30
+grep -E 'rpp|\[init\]|eDMA|MPU|DMA|BAR0|power|event|MSI' "$LOG" | tail -45
+[ -n "${SUDO_UID:-}" ] && chown -R "$SUDO_UID:$SUDO_GID" "$ROOT/driver" "$ROOT/vm" 2>/dev/null
 [ $FAIL = 0 ] && echo "PASS" || echo "FAILED - full log: $LOG"
 exit $FAIL

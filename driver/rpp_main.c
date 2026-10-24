@@ -25,6 +25,57 @@ static uint stage = 2;
 module_param(stage, uint, 0444);
 MODULE_PARM_DESC(stage, "bring-up depth: 0 map only, 1 +eDMA init, 2 +firmware (default)");
 
+static bool mpu_runtime = true;
+module_param(mpu_runtime, bool, 0444);
+MODULE_PARM_DESC(mpu_runtime, "after firmware boot, read version block and apply default power/frequency (Windows D0EntryPost)");
+
+/*
+ * MSI: Windows asks for up to 16 messages and uses 0 (eDMA), 1 (MPU message,
+ * FUN_14000b1c0) and 10 (MPU notification, FUN_14000ae90). With fewer vectors
+ * only the eDMA one exists and the MPU message queue stays empty.
+ */
+static int rpp_setup_irqs(struct rpp_dev *rdev)
+{
+	struct pci_dev *pdev = rdev->pdev;
+	int n, ret;
+
+	rdev->irq = rdev->irq_msg = rdev->irq_note = -1;
+	n = pci_alloc_irq_vectors(pdev, 1, 16, PCI_IRQ_MSI);
+	if (n <= 0)
+		return n ? n : -ENOSPC;
+	rdev->nvec = n;
+
+	ret = request_irq(pci_irq_vector(pdev, 0), rpp_edma_irq, 0, rdev->name, rdev);
+	if (ret)
+		goto free;
+	rdev->irq = pci_irq_vector(pdev, 0);
+	if (n > 1 && !request_irq(pci_irq_vector(pdev, 1), rpp_msg_irq, 0, rdev->name, rdev))
+		rdev->irq_msg = pci_irq_vector(pdev, 1);
+	if (n > 10 && !request_irq(pci_irq_vector(pdev, 10), rpp_note_irq, 0, rdev->name, rdev))
+		rdev->irq_note = pci_irq_vector(pdev, 10);
+	dev_info(rdev->dev, "MSI: %d vectors (eDMA%s%s)\n", n,
+		 rdev->irq_msg > 0 ? ", MPU msg" : "", rdev->irq_note > 0 ? ", MPU notify" : "");
+	return 0;
+free:
+	pci_free_irq_vectors(pdev);
+	rdev->nvec = 0;
+	return ret;
+}
+
+static void rpp_free_irqs(struct rpp_dev *rdev)
+{
+	if (rdev->irq_note > 0)
+		free_irq(rdev->irq_note, rdev);
+	if (rdev->irq_msg > 0)
+		free_irq(rdev->irq_msg, rdev);
+	if (rdev->irq > 0)
+		free_irq(rdev->irq, rdev);
+	if (rdev->nvec)
+		pci_free_irq_vectors(rdev->pdev);
+	rdev->irq = rdev->irq_msg = rdev->irq_note = -1;
+	rdev->nvec = 0;
+}
+
 #define rpp_step(rdev, fmt, ...) do {					\
 	dev_emerg((rdev)->dev, "step: " fmt "\n", ##__VA_ARGS__);	\
 	mdelay(50);							\
@@ -146,6 +197,8 @@ static int rpp_bring_up(struct rpp_dev *rdev)
 		dev_warn(rdev->dev, "firmware load failed: %d (BAR mmap still available to root)\n", ret);
 	else
 		rdev->ready_flags |= RPP_READY_FW;
+	if (!ret && rdev->fw_loaded && mpu_runtime)
+		rpp_mpu_post_boot(rdev);
 
 	/* FUN_1400050d8 tail: clear all eDMA done/abort status */
 	iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_WRITE_INT_CLEAR);
@@ -207,6 +260,11 @@ static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	mutex_init(&rdev->open_lock);
 	mutex_init(&rdev->xfer_lock[0]);
 	mutex_init(&rdev->xfer_lock[1]);
+	mutex_init(&rdev->mpu_lock);
+	spin_lock_init(&rdev->msg_lock);
+	spin_lock_init(&rdev->ev_lock);
+	INIT_KFIFO(rdev->msgs);
+	INIT_LIST_HEAD(&rdev->ev_files);
 	rdev->pdev = pci_dev_get(pdev);
 	rdev->dev = &pdev->dev;
 	rdev->irq = -1;
@@ -239,17 +297,8 @@ static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_put;
 	rpp_step(rdev, "BARs mapped");
 
-	/* One MSI vector (Windows: MSI, MessageNumberLimit 16, uses one) */
-	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
-	if (ret > 0) {
-		rdev->irq = pci_irq_vector(pdev, 0);
-		ret = request_irq(rdev->irq, rpp_edma_irq, 0, rdev->name, rdev);
-		if (ret) {
-			pci_free_irq_vectors(pdev);
-			rdev->irq = -1;
-		}
-	}
-	if (rdev->irq < 0)
+	/* MSI vectors 0 (eDMA), 1 (MPU message), 10 (MPU notify) */
+	if (rpp_setup_irqs(rdev))
 		dev_warn(rdev->dev, "no MSI, eDMA IMWR disabled (completion is polled)\n");
 
 	rpp_report_link(rdev);
@@ -268,10 +317,7 @@ static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 err_quiesce:
 	rpp_edma_quiesce(rdev);
 err_irq:
-	if (rdev->irq > 0) {
-		free_irq(rdev->irq, rdev);
-		pci_free_irq_vectors(pdev);
-	}
+	rpp_free_irqs(rdev);
 err_put:
 	pci_set_drvdata(pdev, NULL);
 	rpp_dev_put(rdev);
@@ -285,10 +331,7 @@ static void rpp_remove(struct pci_dev *pdev)
 	/* blocks new opens, waits for in-flight ioctls, revokes mmaps */
 	rpp_cdev_unregister(rdev);
 	rpp_edma_quiesce(rdev);
-	if (rdev->irq > 0) {
-		free_irq(rdev->irq, rdev);
-		pci_free_irq_vectors(pdev);
-	}
+	rpp_free_irqs(rdev);
 	pci_set_drvdata(pdev, NULL);
 	rpp_dev_put(rdev);	/* open files may still hold references */
 }

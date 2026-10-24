@@ -17,6 +17,10 @@
 #include <linux/rwsem.h>
 #include <linux/kref.h>
 #include <linux/io.h>
+#include <linux/kfifo.h>
+#include <linux/spinlock.h>
+#include <linux/list.h>
+#include "rpp_uapi.h"
 
 #define RPP_DRV_NAME		"rpp"
 #define RPP_DRV_VERSION		"2.0.0"
@@ -193,6 +197,36 @@ struct rpp_dev {
 	u32 max_freq;			/* devext+0xfd4 */
 	u8 mpu_info[RPP_MPU_INFO_SIZE];	/* devext+0xe8, bl info block */
 	u8 version_info[RPP_MPU_INFO_SIZE]; /* devext+0xa8 */
+
+	/* MPU mailbox / power (rpp_mpu.c) */
+	struct mutex mpu_lock;		/* Windows takes both xfer mutexes */
+	u32 power_state;		/* devext+0xfc8: 0 low, 1 active */
+	u32 power_req;			/* devext+0xfd8: last RPP_PARAM_POWER */
+	u32 freq_param;			/* devext+0xfd0: last RPP_PARAM_FREQ */
+	u32 freq_val;			/* devext+0xfcc: encoded value sent */
+	bool acquired;			/* devext+0x10d4 path, IOCTL 0x916 */
+
+	/* extra MSI vectors: 1 = MPU message, 10 = MPU notify (FUN_14000acb0) */
+	int nvec;
+	int irq_msg, irq_note;
+	unsigned long note_count;	/* devext+0x1088 */
+
+	/* MPU message queue (devext+0xf98, 0x10000 B ring of 0x40 B records) */
+	spinlock_t msg_lock;
+	DECLARE_KFIFO(msgs, struct rpp_msg, 1024);
+
+	/* user completion events (devext+0xf40 list), one entry per open file */
+	spinlock_t ev_lock;
+	struct list_head ev_files;
+	unsigned int ev_users;		/* devext+0xf58 */
+};
+
+/* per open file */
+struct rpp_file {
+	struct rpp_dev *rdev;
+	struct list_head node;		/* on rdev->ev_files while any event set */
+	struct eventfd_ctx *ev[RPP_EVENT_MAX];
+	bool on_list;
 };
 
 /* rpp_edma.c */
@@ -206,6 +240,24 @@ int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 
 /* rpp_firmware.c */
 int rpp_load_firmware(struct rpp_dev *rdev);
+
+/* rpp_mpu.c */
+u32 rpp_reg_read(struct rpp_dev *rdev, u32 addr);
+void rpp_reg_write(struct rpp_dev *rdev, u32 addr, u32 val);
+int rpp_mpu_set_power(struct rpp_dev *rdev, u32 state);
+int rpp_mpu_set_freq(struct rpp_dev *rdev, u32 param);
+void rpp_mpu_post_boot(struct rpp_dev *rdev);
+irqreturn_t rpp_msg_irq(int irq, void *data);
+irqreturn_t rpp_note_irq(int irq, void *data);
+void rpp_events_fire(struct rpp_dev *rdev, int index);
+int rpp_event_register(struct rpp_file *rf, int fd, unsigned int index);
+int rpp_event_unregister(struct rpp_file *rf, unsigned int index);
+void rpp_events_release(struct rpp_file *rf);
+long rpp_ioctl_set_param(struct rpp_dev *rdev, void __user *uarg);
+long rpp_ioctl_release(struct rpp_dev *rdev);
+long rpp_ioctl_acquire(struct rpp_dev *rdev);
+long rpp_ioctl_get_msg(struct rpp_dev *rdev, void __user *uarg);
+long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir);
 
 /* rpp_cdev.c */
 int rpp_cdev_register(struct rpp_dev *rdev);
