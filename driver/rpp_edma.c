@@ -226,8 +226,8 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
  *   dir RPP_XFER_WRITE (1): host -> device, DW read engine,  SAR = host, DAR = dev
  * Windows refuses when devext+0xf78 bit0 (link ready) is clear.
  */
-int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
-		 int dir, u32 timeout)
+static int mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
+		    int dir, u32 timeout, bool lock)
 {
 	int engine = dir == RPP_XFER_WRITE ? RPP_ENGINE_READ : RPP_ENGINE_WRITE;
 	dma_addr_t bus;
@@ -243,7 +243,10 @@ int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 	if (!bounce)
 		return -ENOMEM;
 
-	mutex_lock(&rdev->xfer_lock[engine]);
+	if (lock)
+		mutex_lock(&rdev->xfer_lock[engine]);
+	else
+		lockdep_assert_held(&rdev->xfer_lock[engine]);
 	if (dir == RPP_XFER_WRITE) {
 		memcpy(bounce, buf, len);
 		ret = rpp_edma_xfer(rdev, engine, 0, bus, dev_addr, len, timeout);
@@ -252,8 +255,39 @@ int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 		if (!ret)
 			memcpy(buf, bounce, len);
 	}
-	mutex_unlock(&rdev->xfer_lock[engine]);
+	if (lock)
+		mutex_unlock(&rdev->xfer_lock[engine]);
 
 	dma_free_coherent(rdev->dev, len, bounce, bus);
 	return ret;
+}
+
+int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
+		 int dir, u32 timeout)
+{
+	return mpu_xfer(rdev, dev_addr, buf, len, dir, timeout, true);
+}
+
+/* Same, for callers that already hold both xfer locks (rpp_xfer_lock_all) */
+int rpp_mpu_xfer_locked(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
+			int dir, u32 timeout)
+{
+	return mpu_xfer(rdev, dev_addr, buf, len, dir, timeout, false);
+}
+
+/*
+ * FUN_14000fb18 / FUN_140010720 take both per-direction transfer mutexes
+ * (devext+0xe20 then +0xe50) so no user DMA runs during an MPU power or
+ * frequency change.
+ */
+void rpp_xfer_lock_all(struct rpp_dev *rdev)
+{
+	mutex_lock(&rdev->xfer_lock[RPP_ENGINE_READ]);
+	mutex_lock_nested(&rdev->xfer_lock[RPP_ENGINE_WRITE], SINGLE_DEPTH_NESTING);
+}
+
+void rpp_xfer_unlock_all(struct rpp_dev *rdev)
+{
+	mutex_unlock(&rdev->xfer_lock[RPP_ENGINE_WRITE]);
+	mutex_unlock(&rdev->xfer_lock[RPP_ENGINE_READ]);
 }

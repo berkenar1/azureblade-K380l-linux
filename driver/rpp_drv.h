@@ -244,6 +244,10 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		  u32 len, u32 timeout);
 int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 		 int dir, u32 timeout);
+int rpp_mpu_xfer_locked(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
+			int dir, u32 timeout);
+void rpp_xfer_lock_all(struct rpp_dev *rdev);
+void rpp_xfer_unlock_all(struct rpp_dev *rdev);
 
 /* rpp_firmware.c */
 int rpp_load_firmware(struct rpp_dev *rdev);

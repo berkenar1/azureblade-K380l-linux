@@ -109,8 +109,8 @@ static int mbox_send(struct rpp_dev *rdev, u32 magic, u32 arg)
 		iowrite32(MBOX_TAIL, rdev->bar[RPP_BAR_MEM] + MBOX_OFF + 8);
 		return 0;
 	}
-	return rpp_mpu_xfer(rdev, mbox_dev(rdev, MBOX_OFF), m, sizeof(m),
-			    RPP_XFER_WRITE, 1000);
+	return rpp_mpu_xfer_locked(rdev, mbox_dev(rdev, MBOX_OFF), m, sizeof(m),
+				   RPP_XFER_WRITE, 1000);
 }
 
 static int mbox_ack(struct rpp_dev *rdev, u32 off, u32 *val)
@@ -121,13 +121,13 @@ static int mbox_ack(struct rpp_dev *rdev, u32 off, u32 *val)
 	if (rdev->cmd_base == CMD_BASE_BAR)
 		*val = ioread32(rdev->bar[RPP_BAR_MEM] + off);
 	else {
-		ret = rpp_mpu_xfer(rdev, mbox_dev(rdev, off), &v, 4, RPP_XFER_READ, 1000);
+		ret = rpp_mpu_xfer_locked(rdev, mbox_dev(rdev, off), &v, 4, RPP_XFER_READ, 1000);
 		*val = le32_to_cpu(v);
 	}
 	return ret;
 }
 
-/* FUN_14000fd68. Caller holds mpu_lock. */
+/* FUN_14000fd68. Caller holds mpu_lock and both xfer locks (FUN_14000fb18). */
 static int set_power_locked(struct rpp_dev *rdev, u32 state)
 {
 	u32 ack = ~0u;
@@ -163,7 +163,9 @@ int rpp_mpu_set_power(struct rpp_dev *rdev, u32 state)
 	if (state > 1)
 		return -EINVAL;
 	mutex_lock(&rdev->mpu_lock);
+	rpp_xfer_lock_all(rdev);
 	ret = set_power_locked(rdev, state);
+	rpp_xfer_unlock_all(rdev);
 	mutex_unlock(&rdev->mpu_lock);
 	return ret;
 }
@@ -226,6 +228,7 @@ int rpp_mpu_set_freq(struct rpp_dev *rdev, u32 param)
 	}
 
 	mutex_lock(&rdev->mpu_lock);
+	rpp_xfer_lock_all(rdev);
 	saved = rdev->power_state;
 	if (ver >= FREQ_ENCODE_MIN_VER && saved) {
 		/* FUN_14000bcd4: drop to low power around the change */
@@ -241,6 +244,7 @@ int rpp_mpu_set_freq(struct rpp_dev *rdev, u32 param)
 	}
 	if (!ret)
 		rdev->freq_val = val;
+	rpp_xfer_unlock_all(rdev);
 	mutex_unlock(&rdev->mpu_lock);
 	if (ret)
 		dev_err(rdev->dev, "MPU freq %#x (encoded %#x) failed: %d\n", param, val, ret);

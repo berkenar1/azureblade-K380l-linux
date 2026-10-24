@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/eventfd.h>
+#include <sys/wait.h>
 #include "../driver/rpp_uapi.h"
 
 static int fd, fails, passes;
@@ -246,7 +247,89 @@ int main(int argc, char **argv)
 		     !ioctl(fd, RPP_IOCTL_ACQUIRE) && hw(6) == 1 &&
 		     !ioctl(fd, RPP_IOCTL_RELEASE) && hw(6) == 0);
 		setp(RPP_PARAM_POWER, 1);
+		/* FUN_14001f778/f59c: with a registered event (devext+0xf58 != 0) they skip power */
+		{
+			int e = eventfd(0, EFD_NONBLOCK);
+			struct rpp_event_reg r = { .eventfd = e, .index = 1 };
+
+			CASE("mailbox: acquire/release leave power alone while an event is registered",
+			     !setp(RPP_PARAM_POWER, 0) && !ioctl(fd, RPP_IOCTL_REG_EVENT, &r) &&
+			     !ioctl(fd, RPP_IOCTL_ACQUIRE) && hw(6) == 0 &&
+			     !setp(RPP_PARAM_POWER, 1) && !ioctl(fd, RPP_IOCTL_RELEASE) && hw(6) == 1);
+			ioctl(fd, RPP_IOCTL_UNREG_EVENT, &r);
+			close(e);
+		}
 		setp(RPP_PARAM_FREQ, f0);
+	}
+
+	/* ---- concurrency: DMA vs power/freq vs events vs msg, separate fds ---- */
+	{
+		enum { W = 5, ITER = 300 };
+		int st, bad = 0, w;
+		pid_t pid[W];
+
+		for (w = 0; w < W; w++) {
+			pid[w] = fork();
+			if (pid[w])
+				continue;
+			int f = open(path, O_RDWR), err = 0, i;
+			size_t n = 3 * 4096 + 77;
+			uint8_t *a = malloc(n), *b = malloc(n);
+
+			fd = f;
+			for (i = 0; i < ITER && !err; i++) {
+				uint64_t dev = 0x800000 + (uint64_t)w * 0x100000;
+
+				switch (w) {
+				case 0: case 1:	/* own device region, zc write / bounce read */
+					memset(a, (uint8_t)(i + w * 50), n);
+					a[i % n] ^= 0x5a;
+					err = xfer(RPP_IOCTL_DMA_WRITE_ZC, a + 3, n - 3, dev + i) ||
+					      xfer(RPP_IOCTL_DMA_READ, b, n - 3, dev + i) ||
+					      memcmp(a + 3, b, n - 3);
+					break;
+				case 2:		/* bounce write / zc read */
+					memset(a, (uint8_t)i, n);
+					err = xfer(RPP_IOCTL_DMA_WRITE, a, n, dev) ||
+					      xfer(RPP_IOCTL_DMA_READ_ZC, b, n, dev) || memcmp(a, b, n);
+					break;
+				case 3: {	/* events + messages */
+					int e = eventfd(0, EFD_NONBLOCK);
+					struct rpp_event_reg r = { .eventfd = e, .index = i & 1 };
+					struct rpp_msg m;
+
+					err = ioctl(f, RPP_IOCTL_REG_EVENT, &r) ||
+					      ioctl(f, RPP_IOCTL_UNREG_EVENT, &r);
+					if (ioctl(f, RPP_IOCTL_GET_MSG, &m) && errno != EAGAIN)
+						err = 1;
+					close(e);
+					break;
+				}
+				case 4:		/* power / freq / acquire / release */
+					if (mbox)
+						err = setp(RPP_PARAM_POWER, i & 1) ||
+						      setp(RPP_PARAM_FREQ, (i & 2) ? 0x29 : 0x1d) ||
+						      ioctl(f, RPP_IOCTL_ACQUIRE) || ioctl(f, RPP_IOCTL_RELEASE);
+					else
+						err = ioctl(f, RPP_IOCTL_ACQUIRE) || ioctl(f, RPP_IOCTL_RELEASE) ||
+						      hw(6) == ~0ull || hw(7) == ~0ull;
+					break;
+				}
+				if (err)
+					fprintf(stderr, "stress worker %d iter %d failed: %s\n", w, i,
+						strerror(errno));
+			}
+			_exit(err);
+		}
+		for (w = 0; w < W; w++)
+			if (waitpid(pid[w], &st, 0) != pid[w] || !WIFEXITED(st) || WEXITSTATUS(st))
+				bad++;
+		CASE("stress: 5 concurrent workers x 300 iters, data intact, no errors", !bad);
+		if (mbox) {
+			setp(RPP_PARAM_POWER, 1);
+			setp(RPP_PARAM_FREQ, 0x1d);
+			CASE("stress: state consistent afterwards", hw(6) == 1 && hw(7) == 0x1d);
+		}
 	}
 
 	CASE("set_param: unknown selector -> EINVAL", setp(0x12345, 0) && errno == EINVAL);

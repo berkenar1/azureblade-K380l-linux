@@ -19,6 +19,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/vmalloc.h>
 #include <linux/io.h>
+#include <linux/delay.h>
 
 #define SIM_DDR_SIZE	SZ_64M	/* 0x04000000 */
 #define SIM_MPU_SIZE	SZ_1M	/* 0x00100000 */
@@ -26,6 +27,7 @@
 static struct faux_device *sim_fdev;
 static struct rpp_dev *sim_rdev;
 static u8 *sim_ddr, *sim_mpu;
+static atomic_t sim_busy[2];
 
 static void *sim_dev_ptr(u64 addr, u32 len)
 {
@@ -61,10 +63,29 @@ int rpp_sim_xfer(struct rpp_dev *rdev, int engine, u64 sar, u64 dar, u32 len)
 		dev_err(rdev->dev, "sim: device address %#llx+%#x unmapped\n", dev, len);
 		return -EIO;	/* like an eDMA abort */
 	}
+	/*
+	 * Real hardware: one eDMA channel per engine, programmed via shared
+	 * registers, so every caller must hold xfer_lock[engine]. Without
+	 * lockdep, check it here and fail loudly so the test suite sees it.
+	 */
+	if (!mutex_is_locked(&rdev->xfer_lock[engine])) {
+		dev_err(rdev->dev, "sim: %s engine used without xfer_lock\n",
+			engine == RPP_ENGINE_WRITE ? "write" : "read");
+		WARN_ON_ONCE(1);
+		return -EIO;
+	}
+	/* hold the "channel" for a moment so unlocked callers really overlap */
+	if (atomic_inc_return(&sim_busy[engine]) != 1) {
+		atomic_dec(&sim_busy[engine]);
+		dev_err(rdev->dev, "sim: concurrent use of one eDMA channel\n");
+		return -EIO;
+	}
+	udelay(2);
 	if (engine == RPP_ENGINE_WRITE)
 		memcpy(h, d, len);
 	else
 		memcpy(d, h, len);
+	atomic_dec(&sim_busy[engine]);
 	if (engine == RPP_ENGINE_READ && dev >= RPP_DEV_MPU_BASE)
 		sim_mailbox(rdev);
 	return 0;
