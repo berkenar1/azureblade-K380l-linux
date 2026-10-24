@@ -16,3 +16,6 @@ vm/logs/
 decomp/ghidra_proj/
 # duplicate extraction
 extracted_new/
+*.o.d
+.*.d
+tools/test_blob

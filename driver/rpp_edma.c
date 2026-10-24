@@ -1,234 +1,262 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Synopsys DesignWare eDMA engine handling for RPP / AzureBlade
+ * DesignWare eDMA (unrolled map) for RPP. Port of the Windows HAL
+ * (rpp_hal_dma.c / rpp_hal_pcie.c):
+ *
+ *   HalDmaInit            FUN_140006ca8  -> rpp_edma_init
+ *   submit single block   FUN_140008200 + FUN_1400080c0 -> rpp_edma_xfer
+ *   rpp_mpu_xfer          FUN_14000f3a0 -> rpp_mpu_xfer
+ *
+ * Completion: Windows waits on a per-direction event (devext+0xe68 read /
+ * +0xe38 write, 5 s) signalled from the MSI DPC, then polls the channel status
+ * every 10 us for `timeout` iterations. Linux polls the engine INT_STATUS
+ * done/abort bit for the channel (these latch independently of the IMWR /
+ * MSI path), acknowledges it, and then performs the same channel-status poll.
+ * This avoids the race where CONTROL1[6:5] still shows "stopped" from the
+ * previous transfer immediately after the doorbell.
  */
-
 #include "rpp_drv.h"
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/iopoll.h>
 
-static void edma_write32(struct rpp_dev *rdev, u32 reg, u32 val)
+static inline void ew(struct rpp_dev *rdev, u32 reg, u32 v)
 {
-	iowrite32(val, rdev->edma + reg);
+	iowrite32(v, rdev->edma + reg);
 }
 
-static u32 edma_read32(struct rpp_dev *rdev, u32 reg)
+static inline u32 er(struct rpp_dev *rdev, u32 reg)
 {
 	return ioread32(rdev->edma + reg);
 }
 
-static void __iomem *edma_ch_base(struct rpp_dev *rdev, int dir, int ch)
+static inline u32 ch_reg(int engine, int ch, u32 off)
 {
-	u32 offset = (dir == 0 ? DW_EDMA_WR_CH_BASE : DW_EDMA_RD_CH_BASE) +
-		     (ch * DW_EDMA_CH_STRIDE);
-	return rdev->edma + offset;
+	return (engine == RPP_ENGINE_WRITE ? DW_EDMA_WR_CH_BASE : DW_EDMA_RD_CH_BASE) +
+	       ch * DW_EDMA_CH_STRIDE + off;
 }
 
+static inline u32 eng_reg(int engine, u32 wr, u32 rd)
+{
+	return engine == RPP_ENGINE_WRITE ? wr : rd;
+}
+
+/* FUN_140005a98: CONTROL1[6:5]; 1 = running, 2 = halted, 0/3 = idle/stopped */
+static u32 ch_status(struct rpp_dev *rdev, int engine, int ch)
+{
+	return (er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)) >> 5) & 3;
+}
+
+static bool ch_busy(u32 st)
+{
+	return st == DW_EDMA_CS_RUNNING || st == DW_EDMA_CS_HALTED;
+}
+
+/* FUN_1400060a8 (DmaSetOp): enable/disable an engine; on disable spin up to
+ * 200 reads for the bit to clear. */
+static void engine_enable(struct rpp_dev *rdev, int engine, bool on)
+{
+	u32 reg = eng_reg(engine, DW_EDMA_WRITE_ENGINE_EN, DW_EDMA_READ_ENGINE_EN);
+	int i;
+
+	ew(rdev, reg, on);
+	if (on)
+		return;
+	for (i = 0; i < 200 && (er(rdev, reg) & 1); i++)
+		cpu_relax();
+}
+
+/*
+ * HalDmaInit (FUN_140006ca8), called from D0 entry after RppInitializeDMA:
+ * disable both engines, read channel counts, program done/abort IMWR address
+ * and per-channel IMWR data (the endpoint's own MSI address/data, read from
+ * config space), re-enable both engines.
+ */
 int rpp_edma_init(struct rpp_dev *rdev)
 {
 	u32 ctrl;
 	int i;
 
-	/* 1. Disable both engines */
-	edma_write32(rdev, DW_EDMA_WRITE_ENGINE_EN, 0);
-	edma_write32(rdev, DW_EDMA_READ_ENGINE_EN, 0);
+	engine_enable(rdev, RPP_ENGINE_WRITE, false);
+	engine_enable(rdev, RPP_ENGINE_READ, false);
 
-	/* 2. Read channel counts */
-	ctrl = edma_read32(rdev, DW_EDMA_CTRL);
-	rdev->num_wr_chans = ctrl & 0xf;
-	rdev->num_rd_chans = (ctrl >> 16) & 0xf;
-
-	if (rdev->num_wr_chans > 8)
-		rdev->num_wr_chans = 8;
-	if (rdev->num_rd_chans > 8)
-		rdev->num_rd_chans = 8;
-
-	dev_info(rdev->dev, "eDMA discovered: %u write channels, %u read channels\n",
-		 rdev->num_wr_chans, rdev->num_rd_chans);
-
-	if (rdev->num_wr_chans == 0 && rdev->num_rd_chans == 0) {
-		dev_err(rdev->dev, "eDMA reports 0 channels! Aborting.\n");
+	ctrl = er(rdev, DW_EDMA_CTRL);
+	if (ctrl == 0xffffffff) {
+		dev_err(rdev->dev, "eDMA registers read all-ones (device not responding)\n");
+		return -ENODEV;
+	}
+	rdev->num_wr_chans = min_t(u32, ctrl & 0xf, DW_EDMA_MAX_CH);
+	rdev->num_rd_chans = min_t(u32, (ctrl >> 16) & 0xf, DW_EDMA_MAX_CH);
+	if (!rdev->num_wr_chans || !rdev->num_rd_chans) {
+		/* Windows fails only if both are 0; the MPU path needs ch 0 of both */
+		dev_err(rdev->dev, "eDMA reports %u wr / %u rd channels\n",
+			rdev->num_wr_chans, rdev->num_rd_chans);
 		return -ENODEV;
 	}
 
-	/* 3. Allocate descriptor memory for each channel */
-	for (i = 0; i < rdev->num_wr_chans; i++) {
-		struct rpp_edma_chan *ch = &rdev->wr_chans[i];
-		ch->id = i;
-		ch->dir = 0; /* Write / H2D */
-		mutex_init(&ch->lock);
-		init_waitqueue_head(&ch->wq);
+	ew(rdev, DW_EDMA_WRITE_DONE_IMWR_LO, lower_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_WRITE_DONE_IMWR_HI, upper_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_WRITE_ABORT_IMWR_LO, lower_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_WRITE_ABORT_IMWR_HI, upper_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_READ_DONE_IMWR_LO, lower_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_READ_DONE_IMWR_HI, upper_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_READ_ABORT_IMWR_LO, lower_32_bits(rdev->imwr_addr));
+	ew(rdev, DW_EDMA_READ_ABORT_IMWR_HI, upper_32_bits(rdev->imwr_addr));
+	for (i = 0; i < rdev->num_wr_chans; i++)
+		iowrite16(rdev->imwr_data, rdev->edma + DW_EDMA_WRITE_CH_IMWR_DATA + i * 2);
+	for (i = 0; i < rdev->num_rd_chans; i++)
+		iowrite16(rdev->imwr_data, rdev->edma + DW_EDMA_READ_CH_IMWR_DATA + i * 2);
 
-		ch->desc_ring = dma_alloc_coherent(rdev->dev,
-						   sizeof(struct rpp_edma_desc) * 4,
-						   &ch->desc_phys,
-						   GFP_KERNEL);
-		if (!ch->desc_ring) {
-			dev_err(rdev->dev, "Failed to allocate write channel %d descriptors\n", i);
-			return -ENOMEM;
-		}
-	}
+	ew(rdev, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
+	ew(rdev, DW_EDMA_READ_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
 
-	for (i = 0; i < rdev->num_rd_chans; i++) {
-		struct rpp_edma_chan *ch = &rdev->rd_chans[i];
-		ch->id = i;
-		ch->dir = 1; /* Read / D2H */
-		mutex_init(&ch->lock);
-		init_waitqueue_head(&ch->wq);
+	engine_enable(rdev, RPP_ENGINE_WRITE, true);
+	engine_enable(rdev, RPP_ENGINE_READ, true);
 
-		ch->desc_ring = dma_alloc_coherent(rdev->dev,
-						   sizeof(struct rpp_edma_desc) * 4,
-						   &ch->desc_phys,
-						   GFP_KERNEL);
-		if (!ch->desc_ring) {
-			dev_err(rdev->dev, "Failed to allocate read channel %d descriptors\n", i);
-			return -ENOMEM;
-		}
-	}
-
-	/* 4. Enable both engines */
-	edma_write32(rdev, DW_EDMA_WRITE_ENGINE_EN, 1);
-	edma_write32(rdev, DW_EDMA_READ_ENGINE_EN, 1);
-
+	dev_info(rdev->dev, "eDMA: %u write / %u read channels\n",
+		 rdev->num_wr_chans, rdev->num_rd_chans);
 	return 0;
 }
 
-void rpp_edma_cleanup(struct rpp_dev *rdev)
+/* Stop both engines and drop pending interrupt status (suspend / remove). */
+void rpp_edma_quiesce(struct rpp_dev *rdev)
 {
-	int i;
-
-	/* Disable engines */
-	edma_write32(rdev, DW_EDMA_WRITE_ENGINE_EN, 0);
-	edma_write32(rdev, DW_EDMA_READ_ENGINE_EN, 0);
-
-	for (i = 0; i < rdev->num_wr_chans; i++) {
-		struct rpp_edma_chan *ch = &rdev->wr_chans[i];
-		if (ch->desc_ring) {
-			dma_free_coherent(rdev->dev,
-					  sizeof(struct rpp_edma_desc) * 4,
-					  ch->desc_ring,
-					  ch->desc_phys);
-			ch->desc_ring = NULL;
-		}
-	}
-
-	for (i = 0; i < rdev->num_rd_chans; i++) {
-		struct rpp_edma_chan *ch = &rdev->rd_chans[i];
-		if (ch->desc_ring) {
-			dma_free_coherent(rdev->dev,
-					  sizeof(struct rpp_edma_desc) * 4,
-					  ch->desc_ring,
-					  ch->desc_phys);
-			ch->desc_ring = NULL;
-		}
-	}
+	if (!rdev->edma)
+		return;
+	engine_enable(rdev, RPP_ENGINE_WRITE, false);
+	engine_enable(rdev, RPP_ENGINE_READ, false);
+	ew(rdev, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
+	ew(rdev, DW_EDMA_READ_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
 }
 
 /*
- * Low-level single DMA transfer submit and poll completion
+ * MSI handler. Transfers complete by polling INT_STATUS (see top comment), so
+ * the ISR only accounts the interrupt; it must not clear INT_STATUS or the
+ * poller would miss the completion. Returning IRQ_HANDLED for every MSI is
+ * correct because MSI is never shared.
  */
-static int rpp_edma_transfer_sync(struct rpp_dev *rdev, int dir, int ch_idx,
-				  dma_addr_t src_phys, dma_addr_t dst_phys,
-				  size_t len, int timeout_ms)
+irqreturn_t rpp_edma_irq(int irq, void *data)
 {
-	struct rpp_edma_chan *chan;
-	void __iomem *ch_base;
-	u32 doorbell_reg;
-	int timeout_us = timeout_ms * 1000;
-	u32 status;
+	struct rpp_dev *rdev = data;
 
-	if (dir == 0) {
-		if (ch_idx >= rdev->num_wr_chans)
-			return -EINVAL;
-		chan = &rdev->wr_chans[ch_idx];
-		doorbell_reg = DW_EDMA_WRITE_DOORBELL;
-	} else {
-		if (ch_idx >= rdev->num_rd_chans)
-			return -EINVAL;
-		chan = &rdev->rd_chans[ch_idx];
-		doorbell_reg = DW_EDMA_READ_DOORBELL;
-	}
-
-	mutex_lock(&chan->lock);
-
-	ch_base = edma_ch_base(rdev, dir, ch_idx);
-
-	/*
-	 * Single-block transfer, matching the Windows mailbox path
-	 * (FUN_1400080c0): CONTROL1 + SIZE + SAR + DAR, then doorbell. SAR/DAR
-	 * go straight into the channel registers; no linked-list descriptor
-	 * (that is the separate bulk scatter/gather path, not this one).
-	 */
-	iowrite32(DW_EDMA_CH_CTRL_SINGLE, ch_base + DW_EDMA_CH_CONTROL1);
-	iowrite32(0, ch_base + DW_EDMA_CH_CONTROL1_HIGH);
-	iowrite32(len, ch_base + DW_EDMA_CH_SIZE);
-	iowrite32(lower_32_bits(src_phys), ch_base + DW_EDMA_CH_SAR_LOW);
-	iowrite32(upper_32_bits(src_phys), ch_base + DW_EDMA_CH_SAR_HIGH);
-	iowrite32(lower_32_bits(dst_phys), ch_base + DW_EDMA_CH_DAR_LOW);
-	iowrite32(upper_32_bits(dst_phys), ch_base + DW_EDMA_CH_DAR_HIGH);
-
-	/* Ring doorbell */
-	edma_write32(rdev, doorbell_reg, ch_idx & 0x7);
-
-	/* Poll for completion: status = (val >> 5) & 3; 0 or 3 means idle/done */
-	while (timeout_us > 0) {
-		status = (ioread32(ch_base + DW_EDMA_CH_CONTROL1) >> 5) & 0x3;
-		if (status == 0 || status == 3) {
-			mutex_unlock(&chan->lock);
-			return 0;
-		}
-		udelay(10);
-		timeout_us -= 10;
-	}
-
-	mutex_unlock(&chan->lock);
-	dev_warn(rdev->dev, "eDMA transfer timed out (dir=%d ch=%d status=%d)\n",
-		 dir, ch_idx, status);
-	return -ETIMEDOUT;
+	rdev->irq_count++;
+	return IRQ_HANDLED;
 }
 
 /*
- * MPU Mailbox Transfer (rpp_mpu_xfer)
- * dir: 0 = read from MPU/device (D2H), 1 = write to MPU/device (H2D)
+ * One single-block transfer on (engine, ch). Mirrors FUN_140008200/80c0:
+ * bounds checks, enable engine, CONTROL1 = 0x04000018, CONTROL1_HI = 0,
+ * SIZE, SAR, DAR, weight 0, doorbell. Caller holds xfer_lock[engine].
+ *
+ * timeout: Windows poll-iteration count (10 us each), as passed to
+ * rpp_mpu_xfer. The done-bit wait is additionally bounded by 5 s, the
+ * Windows event wait.
  */
-int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len, int dir, int timeout_ms)
+int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
+		  u32 len, u32 timeout)
 {
-	void *bounce_buf;
-	dma_addr_t bounce_phys;
+	u32 stat_reg = eng_reg(engine, DW_EDMA_WRITE_INT_STATUS, DW_EDMA_READ_INT_STATUS);
+	u32 clr_reg = eng_reg(engine, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_READ_INT_CLEAR);
+	u32 db_reg = eng_reg(engine, DW_EDMA_WRITE_DOORBELL, DW_EDMA_READ_DOORBELL);
+	u32 done = BIT(ch), abort = BIT(16 + ch), st, v;
 	int ret;
 
-	if (!buf || len == 0)
+	if (ch >= (engine == RPP_ENGINE_WRITE ? rdev->num_wr_chans : rdev->num_rd_chans))
+		return -EINVAL;
+	if (len == 0 || len > DW_EDMA_MAX_XFER)
 		return -EINVAL;
 
-	/* Allocate coherent buffer for host side of DMA */
-	bounce_buf = dma_alloc_coherent(rdev->dev, len, &bounce_phys, GFP_KERNEL);
-	if (!bounce_buf)
-		return -ENOMEM;
-
-	/*
-	 * The eDMA lives on the endpoint, so engine names are from the
-	 * device's point of view (matches the Windows driver):
-	 *   "read"  engine: PCIe (host) -> local, SAR = host,   DAR = device
-	 *   "write" engine: local -> PCIe (host), SAR = device, DAR = host
-	 * The wrong engine makes the device DMA to arbitrary host physical
-	 * addresses (dev_addr is not a host address) and hangs the machine.
-	 */
-	if (dir == 1) { /* Write to device: host -> device => rd engine */
-		mutex_lock(&rdev->mpu_wr_lock);
-		memcpy(bounce_buf, buf, len);
-		ret = rpp_edma_transfer_sync(rdev, 1 /* rd engine */, 0 /* ch 0 */,
-					    bounce_phys, (dma_addr_t)dev_addr,
-					    len, timeout_ms);
-		mutex_unlock(&rdev->mpu_wr_lock);
-	} else { /* Read from device: device -> host => wr engine */
-		mutex_lock(&rdev->mpu_rd_lock);
-		ret = rpp_edma_transfer_sync(rdev, 0 /* wr engine */, 0 /* ch 0 */,
-					    (dma_addr_t)dev_addr, bounce_phys,
-					    len, timeout_ms);
-		if (ret == 0)
-			memcpy(buf, bounce_buf, len);
-		mutex_unlock(&rdev->mpu_rd_lock);
+	/* FUN_14000f3a0: wait for the channel to leave running/halted (99999 x 10 us) */
+	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
+				 v, !ch_busy((v >> 5) & 3), 10, 1000000);
+	if (ret) {
+		dev_err(rdev->dev, "eDMA %s ch%d stuck busy (CONTROL1 %#x)\n",
+			engine ? "rd" : "wr", ch, v);
+		return -EBUSY;
 	}
 
-	dma_free_coherent(rdev->dev, len, bounce_buf, bounce_phys);
+	ew(rdev, clr_reg, done | abort);
+	engine_enable(rdev, engine, true);
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1), DW_EDMA_CTRL1_SINGLE);
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1_HI), 0);
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_SIZE), len);
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_SAR_LO), lower_32_bits(sar));
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_SAR_HI), upper_32_bits(sar));
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_DAR_LO), lower_32_bits(dar));
+	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_DAR_HI), upper_32_bits(dar));
+	/* FUN_14000622c: arbitration weight for this channel = 0 */
+	{
+		u32 arb = eng_reg(engine, ch < 4 ? DW_EDMA_WRITE_ARB_LO : DW_EDMA_WRITE_ARB_HI,
+				  ch < 4 ? DW_EDMA_READ_ARB_LO : DW_EDMA_READ_ARB_HI);
+		u32 shift = (ch & 3) * 5;
+
+		ew(rdev, arb, er(rdev, arb) & ~(0x1fu << shift));
+	}
+	wmb();
+	ew(rdev, db_reg, ch & 7);	/* FUN_140005ec0, abort bit clear */
+
+	ret = readx_poll_timeout(ioread32, rdev->edma + stat_reg, v,
+				 (v & (done | abort)) || v == 0xffffffff, 10, 5000000);
+	if (ret || v == 0xffffffff || (v & abort)) {
+		dev_err(rdev->dev, "eDMA %s ch%d %s (INT_STATUS %#x, CONTROL1 %#x, %#x B %#llx->%#llx)\n",
+			engine ? "rd" : "wr", ch,
+			ret ? "timeout" : v == 0xffffffff ? "device gone" : "abort",
+			v, er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)), len, sar, dar);
+		/* FUN_140005ec0 with abort=1 */
+		ew(rdev, db_reg, BIT(31) | (ch & 7));
+		ew(rdev, clr_reg, done | abort);
+		return ret ? -ETIMEDOUT : -EIO;
+	}
+	ew(rdev, clr_reg, done | abort);
+
+	/* FUN_14000f3a0 tail: channel must report idle within timeout x 10 us */
+	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
+				 v, !ch_busy((v >> 5) & 3), 10, (u64)max(timeout, 1u) * 10);
+	if (ret) {
+		st = (v >> 5) & 3;
+		dev_err(rdev->dev, "eDMA %s ch%d done but status %u\n",
+			engine ? "rd" : "wr", ch, st);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/*
+ * rpp_mpu_xfer (FUN_14000f3a0): copy len bytes between a kernel buffer and a
+ * 40-bit MPU device address over eDMA channel 0.
+ *   dir RPP_XFER_READ  (0): device -> host, DW write engine, SAR = dev, DAR = host
+ *   dir RPP_XFER_WRITE (1): host -> device, DW read engine,  SAR = host, DAR = dev
+ * Windows refuses when devext+0xf78 bit0 (link ready) is clear.
+ */
+int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
+		 int dir, u32 timeout)
+{
+	int engine = dir == RPP_XFER_WRITE ? RPP_ENGINE_READ : RPP_ENGINE_WRITE;
+	dma_addr_t bus;
+	void *bounce;
+	int ret;
+
+	if (!buf || !len || len > DW_EDMA_MAX_XFER)
+		return -EINVAL;
+	if (!(rdev->ready_flags & RPP_READY_LINK))
+		return -ENODEV;
+
+	bounce = dma_alloc_coherent(rdev->dev, len, &bus, GFP_KERNEL);
+	if (!bounce)
+		return -ENOMEM;
+
+	mutex_lock(&rdev->xfer_lock[engine]);
+	if (dir == RPP_XFER_WRITE) {
+		memcpy(bounce, buf, len);
+		ret = rpp_edma_xfer(rdev, engine, 0, bus, dev_addr, len, timeout);
+	} else {
+		ret = rpp_edma_xfer(rdev, engine, 0, dev_addr, bus, len, timeout);
+		if (!ret)
+			memcpy(buf, bounce, len);
+	}
+	mutex_unlock(&rdev->xfer_lock[engine]);
+
+	dma_free_coherent(rdev->dev, len, bounce, bus);
 	return ret;
 }

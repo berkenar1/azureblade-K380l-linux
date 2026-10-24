@@ -1,134 +1,238 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * PCI Driver Entry for AzurEngine / AzureBlade K-series NPU (RPP)
+ * PCI glue for the AzureBlade / RPP NPU.
+ *
+ * Bring-up order follows the Windows driver:
+ *   PrepareHardware   FUN_140022d60  map BARs, small-bar detect
+ *   D0Entry           FUN_14000499c  link check, iATU, RppInitializeDMA,
+ *                                    MSI mirror, HalDmaInit
+ *   D0EntryPostIntr   FUN_1400050d8  firmware load, int clear
  */
-
 #include "rpp_drv.h"
 #include <linux/module.h>
+#include <linux/delay.h>
+#include <linux/interrupt.h>
+#include <linux/idr.h>
+
+static DEFINE_IDA(rpp_ida);
+
+/* Read the PCI command register and require MEM|MASTER, not all-ones
+ * (FUN_14000499c / FUN_1400050d8: cfg 0x04 "& 6" check). */
+static bool rpp_link_ok(struct rpp_dev *rdev)
+{
+	u32 v = 0;
+
+	pci_read_config_dword(rdev->pdev, PCI_COMMAND, &v);
+	return v != 0xffffffff && (v & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
+}
+
+/*
+ * D0 entry (FUN_14000499c), minus the parts Linux core already does
+ * (power state, config restore). Windows retrains the link to the
+ * advertised max speed via LnkCtl2 + GEN2_CTRL (FUN_14000e0d4); this is left
+ * to the PCI core / firmware on Linux and only reported.
+ */
+static int rpp_hw_init(struct rpp_dev *rdev)
+{
+	u16 msi_ctl = 0;
+	u32 lo = 0, hi = 0, data = 0;
+	int msi = rdev->pdev->msi_cap;
+
+	if (!rpp_link_ok(rdev)) {
+		dev_err(rdev->dev, "PCIe link / command register not ready\n");
+		rdev->ready_flags &= ~RPP_READY_LINK;
+		return -EIO;
+	}
+	rdev->ready_flags |= RPP_READY_LINK;
+
+	/* iATU inbound region 0: BAR0 -> device address 0 (BAR match mode) */
+	rpp_dbi_write(rdev, RPP_IATU_IB0_LTAR_LO, 0);
+	rpp_dbi_write(rdev, RPP_IATU_IB0_LTAR_HI, 0);
+	rpp_dbi_write(rdev, RPP_IATU_IB0_CTRL1, 0);
+	rpp_dbi_write(rdev, RPP_IATU_IB0_CTRL2, RPP_IATU_CTRL2_EN_BAR0);
+
+	/*
+	 * MSI address/data -> eDMA IMWR target (FUN_140004858 + HalDmaInit).
+	 * Windows also copies them into the DBI MSI registers (+0x54..0x5c),
+	 * which are the same registers the host config writes already hit, and
+	 * forces MSI ctl = 0x1db / mask = 0. Linux owns MSI programming, so we
+	 * only read back what the PCI core configured.
+	 */
+	if (msi && rdev->irq > 0) {
+		pci_read_config_word(rdev->pdev, msi + PCI_MSI_FLAGS, &msi_ctl);
+		pci_read_config_dword(rdev->pdev, msi + PCI_MSI_ADDRESS_LO, &lo);
+		if (msi_ctl & PCI_MSI_FLAGS_64BIT) {
+			pci_read_config_dword(rdev->pdev, msi + PCI_MSI_ADDRESS_HI, &hi);
+			pci_read_config_dword(rdev->pdev, msi + PCI_MSI_DATA_64, &data);
+		} else {
+			pci_read_config_dword(rdev->pdev, msi + PCI_MSI_DATA_32, &data);
+		}
+	}
+	rdev->imwr_addr = (u64)hi << 32 | lo;
+	rdev->imwr_data = data & 0xffff;
+
+	if (!rdev->small_bar) {
+		/* normal-bar only (FUN_14000499c tail) */
+		u32 v = ioread32(rdev->bar[RPP_BAR_CTRL] + RPP_CTRL_REG_21018);
+
+		if ((v & 0xf0000) != 0x70000)
+			iowrite32(RPP_CTRL_21018_VAL, rdev->bar[RPP_BAR_CTRL] + RPP_CTRL_REG_21018);
+	}
+
+	return rpp_edma_init(rdev);
+}
+
+static void rpp_report_link(struct rpp_dev *rdev)
+{
+	u16 sta = 0;
+	u32 cap = 0;
+
+	pcie_capability_read_dword(rdev->pdev, PCI_EXP_LNKCAP, &cap);
+	pcie_capability_read_word(rdev->pdev, PCI_EXP_LNKSTA, &sta);
+	if ((sta & PCI_EXP_LNKSTA_CLS) != (cap & PCI_EXP_LNKCAP_SLS))
+		dev_warn(rdev->dev, "link at gen%u, device supports gen%u (Windows retrains, Linux does not)\n",
+			 sta & PCI_EXP_LNKSTA_CLS, cap & PCI_EXP_LNKCAP_SLS);
+}
+
+static int rpp_bring_up(struct rpp_dev *rdev)
+{
+	int ret = rpp_hw_init(rdev);
+
+	if (ret)
+		return ret;
+
+	ret = rpp_load_firmware(rdev);
+	if (ret)
+		dev_warn(rdev->dev, "firmware load failed: %d (BAR mmap still available to root)\n", ret);
+	else
+		rdev->ready_flags |= RPP_READY_FW;
+
+	/* FUN_1400050d8 tail: clear all eDMA done/abort status */
+	iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_WRITE_INT_CLEAR);
+	iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_READ_INT_CLEAR);
+	return 0;
+}
+
+static int rpp_map_bars(struct rpp_dev *rdev)
+{
+	static const int bars[] = { RPP_BAR_MEM, RPP_BAR_EDMA, RPP_BAR_CTRL };
+	struct pci_dev *pdev = rdev->pdev;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(bars); i++) {
+		int b = bars[i];
+
+		if (!(pci_resource_flags(pdev, b) & IORESOURCE_MEM) || !pci_resource_len(pdev, b)) {
+			dev_err(rdev->dev, "BAR%d missing\n", b);
+			return -ENODEV;
+		}
+		rdev->bar_phys[b] = pci_resource_start(pdev, b);
+		rdev->bar_len[b] = pci_resource_len(pdev, b);
+		rdev->bar[b] = pcim_iomap(pdev, b, 0);
+		if (!rdev->bar[b])
+			return -ENOMEM;
+	}
+
+	rdev->small_bar = rdev->bar_len[RPP_BAR_EDMA] == RPP_SMALL_BAR_LEN;
+	if (rdev->small_bar) {
+		rdev->dbi = rdev->bar[RPP_BAR_CTRL];
+		if (rdev->bar_len[RPP_BAR_CTRL] < RPP_DBI_EDMA + 0x1000)
+			return -ENODEV;
+	} else {
+		if (rdev->bar_len[RPP_BAR_EDMA] < RPP_DBI_DEV_ADDR + RPP_DBI_EDMA + 0x1000) {
+			dev_err(rdev->dev, "normal-bar BAR2 too small (%pa)\n",
+				&rdev->bar_len[RPP_BAR_EDMA]);
+			return -ENODEV;
+		}
+		rdev->dbi = rdev->bar[RPP_BAR_EDMA] + RPP_DBI_DEV_ADDR;
+	}
+	rdev->edma = rdev->dbi + RPP_DBI_EDMA;
+
+	dev_info(rdev->dev, "BAR0 %lluM BAR2 %lluK BAR4 %lluK, %s bar\n",
+		 (u64)rdev->bar_len[0] >> 20, (u64)rdev->bar_len[2] >> 10,
+		 (u64)rdev->bar_len[4] >> 10, rdev->small_bar ? "small" : "normal");
+	return 0;
+}
 
 static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	struct rpp_dev *rdev;
 	int ret;
 
-	dev_info(&pdev->dev, "Probing AzureBlade Accelerator (VID:DID = %04x:%04x)\n",
-		 pdev->vendor, pdev->device);
-
-	rdev = devm_kzalloc(&pdev->dev, sizeof(*rdev), GFP_KERNEL);
+	rdev = kzalloc(sizeof(*rdev), GFP_KERNEL);
 	if (!rdev)
 		return -ENOMEM;
-
-	rdev->pdev = pdev;
+	kref_init(&rdev->ref);
+	init_rwsem(&rdev->lifetime);
+	mutex_init(&rdev->open_lock);
+	mutex_init(&rdev->xfer_lock[0]);
+	mutex_init(&rdev->xfer_lock[1]);
+	rdev->pdev = pci_dev_get(pdev);
 	rdev->dev = &pdev->dev;
+	rdev->irq = -1;
 	pci_set_drvdata(pdev, rdev);
 
-	mutex_init(&rdev->mpu_wr_lock);
-	mutex_init(&rdev->mpu_rd_lock);
-
-	ret = pci_enable_device(pdev);
-	if (ret) {
-		dev_err(&pdev->dev, "Cannot enable PCI device: %d\n", ret);
-		return ret;
+	rdev->id = ida_alloc(&rpp_ida, GFP_KERNEL);
+	if (rdev->id < 0) {
+		ret = rdev->id;
+		goto err_put;
 	}
+	snprintf(rdev->name, sizeof(rdev->name), "rpp%d", rdev->id);
 
+	ret = pcim_enable_device(pdev);
+	if (ret)
+		goto err_put;
+	ret = pcim_request_all_regions(pdev, RPP_DRV_NAME);
+	if (ret)
+		goto err_put;
 	pci_set_master(pdev);
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-	if (ret) {
+	if (ret)
 		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (ret)
+		goto err_put;
+
+	ret = rpp_map_bars(rdev);
+	if (ret)
+		goto err_put;
+
+	/* One MSI vector (Windows: MSI, MessageNumberLimit 16, uses one) */
+	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
+	if (ret > 0) {
+		rdev->irq = pci_irq_vector(pdev, 0);
+		ret = request_irq(rdev->irq, rpp_edma_irq, 0, rdev->name, rdev);
 		if (ret) {
-			dev_err(&pdev->dev, "No suitable DMA available\n");
-			goto err_disable_pci;
+			pci_free_irq_vectors(pdev);
+			rdev->irq = -1;
 		}
 	}
+	if (rdev->irq < 0)
+		dev_warn(rdev->dev, "no MSI, eDMA IMWR disabled (completion is polled)\n");
 
-	ret = pci_request_regions(pdev, RPP_DRV_NAME);
-	if (ret) {
-		dev_err(&pdev->dev, "Cannot reserve PCI regions: %d\n", ret);
-		goto err_disable_pci;
-	}
+	rpp_report_link(rdev);
+	ret = rpp_bring_up(rdev);
+	if (ret)
+		goto err_irq;
 
-	/* Map BAR 0 (Device Memory / SRAM) */
-	rdev->bar0_phys = pci_resource_start(pdev, RPP_BAR_MEM);
-	rdev->bar0_len = pci_resource_len(pdev, RPP_BAR_MEM);
-	rdev->bar0 = pci_iomap(pdev, RPP_BAR_MEM, 0);
-	if (!rdev->bar0) {
-		dev_err(&pdev->dev, "Cannot map BAR 0 (len=%llu)\n", (u64)rdev->bar0_len);
-		ret = -EIO;
-		goto err_release_regions;
-	}
+	ret = rpp_cdev_register(rdev);
+	if (ret)
+		goto err_quiesce;
 
-	/* Map BAR 2 (DesignWare eDMA registers) */
-	rdev->bar2_phys = pci_resource_start(pdev, RPP_BAR_EDMA);
-	rdev->bar2_len = pci_resource_len(pdev, RPP_BAR_EDMA);
-	rdev->bar2 = pci_iomap(pdev, RPP_BAR_EDMA, 0);
-	if (!rdev->bar2) {
-		dev_err(&pdev->dev, "Cannot map BAR 2 (len=%llu)\n", (u64)rdev->bar2_len);
-		ret = -EIO;
-		goto err_unmap_bar0;
-	}
-
-	/* Map BAR 4 (MPU / Mailbox) */
-	rdev->bar4_phys = pci_resource_start(pdev, RPP_BAR_CTRL);
-	rdev->bar4_len = pci_resource_len(pdev, RPP_BAR_CTRL);
-	rdev->bar4 = pci_iomap(pdev, RPP_BAR_CTRL, 0);
-	if (!rdev->bar4) {
-		dev_err(&pdev->dev, "Cannot map BAR 4 (len=%llu)\n", (u64)rdev->bar4_len);
-		ret = -EIO;
-		goto err_unmap_bar2;
-	}
-
-	dev_info(&pdev->dev, "BARs mapped: BAR0(Mem)=%llu MB, BAR2(eDMA)=%llu KB, BAR4(Ctrl)=%llu KB\n",
-		 (u64)rdev->bar0_len >> 20, (u64)rdev->bar2_len >> 10, (u64)rdev->bar4_len >> 10);
-
-	/*
-	 * Locate the eDMA register block (HARDWARE_INTERFACE.md §15). BAR2 == 2 MB
-	 * selects the device's "small-bar" layout, where the eDMA regs live in BAR4
-	 * at +0x380000; otherwise it is the "normal-bar" layout at BAR2+0x7380000.
-	 */
-	if (rdev->bar2_len == 0x200000) {
-		rdev->edma = rdev->bar4 + RPP_EDMA_OFF_SMALL;
-		dev_info(&pdev->dev, "small-bar: eDMA regs at BAR4+0x%x\n", RPP_EDMA_OFF_SMALL);
-	} else {
-		rdev->edma = rdev->bar2 + RPP_EDMA_OFF_NORMAL;
-		dev_info(&pdev->dev, "normal-bar: eDMA regs at BAR2+0x%x\n", RPP_EDMA_OFF_NORMAL);
-	}
-
-	/* Initialize eDMA engine */
-	ret = rpp_edma_init(rdev);
-	if (ret) {
-		dev_err(&pdev->dev, "eDMA init failed: %d\n", ret);
-		goto err_unmap_bar4;
-	}
-
-	/* Attempt firmware load and MPU handshake */
-	ret = rpp_load_firmware(rdev);
-	if (ret) {
-		dev_warn(&pdev->dev, "Firmware load deferred or failed: %d (device still accessible via chardev)\n", ret);
-	}
-
-	/* Initialize chardev /dev/rpp0 */
-	ret = rpp_cdev_init(rdev);
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to create character device: %d\n", ret);
-		goto err_cleanup_edma;
-	}
-
-	dev_info(&pdev->dev, "AzureBlade device probe complete successfully\n");
+	dev_info(rdev->dev, "/dev/%s ready (firmware %s)\n", rdev->name,
+		 rdev->fw_loaded ? "running" : "NOT running");
 	return 0;
 
-err_cleanup_edma:
-	rpp_edma_cleanup(rdev);
-err_unmap_bar4:
-	pci_iounmap(pdev, rdev->bar4);
-err_unmap_bar2:
-	pci_iounmap(pdev, rdev->bar2);
-err_unmap_bar0:
-	pci_iounmap(pdev, rdev->bar0);
-err_release_regions:
-	pci_release_regions(pdev);
-err_disable_pci:
-	pci_disable_device(pdev);
+err_quiesce:
+	rpp_edma_quiesce(rdev);
+err_irq:
+	if (rdev->irq > 0) {
+		free_irq(rdev->irq, rdev);
+		pci_free_irq_vectors(pdev);
+	}
+err_put:
+	pci_set_drvdata(pdev, NULL);
+	rpp_dev_put(rdev);
 	return ret;
 }
 
@@ -136,68 +240,78 @@ static void rpp_remove(struct pci_dev *pdev)
 {
 	struct rpp_dev *rdev = pci_get_drvdata(pdev);
 
-	dev_info(&pdev->dev, "Removing AzureBlade device\n");
-
-	rpp_cdev_cleanup(rdev);
-	rpp_edma_cleanup(rdev);
-
-	pci_iounmap(pdev, rdev->bar4);
-	pci_iounmap(pdev, rdev->bar2);
-	pci_iounmap(pdev, rdev->bar0);
-	pci_release_regions(pdev);
-	pci_disable_device(pdev);
+	/* blocks new opens, waits for in-flight ioctls, revokes mmaps */
+	rpp_cdev_unregister(rdev);
+	rpp_edma_quiesce(rdev);
+	if (rdev->irq > 0) {
+		free_irq(rdev->irq, rdev);
+		pci_free_irq_vectors(pdev);
+	}
+	pci_set_drvdata(pdev, NULL);
+	rpp_dev_put(rdev);	/* open files may still hold references */
 }
+
+void rpp_dev_free(struct kref *ref);
+void rpp_dev_free(struct kref *ref)
+{
+	struct rpp_dev *rdev = container_of(ref, struct rpp_dev, ref);
+
+	if (rdev->id >= 0)
+		ida_free(&rpp_ida, rdev->id);
+	pci_dev_put(rdev->pdev);
+	kfree(rdev);
+}
+
+/*
+ * Power management. The device advertises D3cold (INF D3ColdSupported), which
+ * wipes ICCM, so resume redoes the full D0-entry + firmware sequence. The
+ * firmware loader skips the upload if the MPU still reports 0xABCD.
+ */
+static int rpp_suspend(struct device *dev)
+{
+	struct rpp_dev *rdev = dev_get_drvdata(dev);
+
+	down_write(&rdev->lifetime);	/* no ioctl may run across suspend */
+	rpp_edma_quiesce(rdev);
+	rdev->fw_loaded = false;
+	rdev->ready_flags = 0;
+	return 0;
+}
+
+static int rpp_resume(struct device *dev)
+{
+	struct rpp_dev *rdev = dev_get_drvdata(dev);
+	int ret;
+
+	ret = rpp_bring_up(rdev);
+	up_write(&rdev->lifetime);
+	if (ret)
+		dev_err(dev, "resume bring-up failed: %d\n", ret);
+	return 0;	/* keep the device bound so the user can retry/unbind */
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rpp_pm_ops, rpp_suspend, rpp_resume);
 
 static const struct pci_device_id rpp_pci_tbl[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_RPP, PCI_DEVICE_ID_RPP_A) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_RPP, PCI_DEVICE_ID_RPP_B) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_RPP, PCI_DEVICE_ID_RPP_K) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_RPP_ALT, PCI_DEVICE_ID_RPP_ALT) },
-	{ 0, }
+	{ }
 };
 MODULE_DEVICE_TABLE(pci, rpp_pci_tbl);
 
-/*
- * Power management. The INF advertises D3cold + S0 idle, which can drop device
- * power and wipe ICCM, so resume quiesces the eDMA on the way down and re-inits
- * + reloads firmware on the way up (the "already loaded" check makes reload a
- * no-op if power was in fact retained).
- */
-static int __maybe_unused rpp_suspend(struct device *dev)
-{
-	struct rpp_dev *rdev = dev_get_drvdata(dev);
-
-	rpp_edma_cleanup(rdev);		/* disables both engines, frees desc rings */
-	rdev->fw_loaded = false;
-	return 0;
-}
-
-static int __maybe_unused rpp_resume(struct device *dev)
-{
-	struct rpp_dev *rdev = dev_get_drvdata(dev);
-	int ret;
-
-	ret = rpp_edma_init(rdev);
-	if (ret)
-		return ret;
-	rpp_load_firmware(rdev);	/* best-effort; cdev stays usable either way */
-	return 0;
-}
-
-static SIMPLE_DEV_PM_OPS(rpp_pm_ops, rpp_suspend, rpp_resume);
-
 static struct pci_driver rpp_pci_driver = {
-	.name     = RPP_DRV_NAME,
-	.id_table = rpp_pci_tbl,
-	.probe    = rpp_probe,
-	.remove   = rpp_remove,
-	.driver.pm = &rpp_pm_ops,
+	.name      = RPP_DRV_NAME,
+	.id_table  = rpp_pci_tbl,
+	.probe     = rpp_probe,
+	.remove    = rpp_remove,
+	.driver.pm = pm_sleep_ptr(&rpp_pm_ops),
 };
-
 module_pci_driver(rpp_pci_driver);
 
 MODULE_AUTHOR("AzureBlade Driver Reverse Engineering Project");
-MODULE_DESCRIPTION("Linux Driver for AzurEngine AzureBlade K-series NPU");
+MODULE_DESCRIPTION("AzurEngine AzureBlade K-series NPU (RPP)");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(RPP_DRV_VERSION);
 MODULE_FIRMWARE("rpp/firmware.bin");

@@ -1,242 +1,225 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Linux driver for AzurEngine / AzureBlade K-series AI Acceleration Module (RPP)
- * PCI ID: 1F2E:00C1 (Subsystem: 17AA:3801 Lenovo)
+ * PCI ID 1F2E:00C1, Lenovo subsystem 17AA:3801.
  *
- * Reverse-engineered from Windows driver (rpp_drv_win.sys).
+ * Reverse-engineered from the Windows KMDF driver rpp_drv_win.sys (v16.41.56.4).
+ * Every constant cites the Windows function it was read from (FUN_<addr>);
+ * HARDWARE_INTERFACE.md has the full derivation and a verification matrix.
  */
-
 #ifndef _RPP_DRV_H_
 #define _RPP_DRV_H_
 
 #include <linux/types.h>
 #include <linux/pci.h>
-#include <linux/cdev.h>
-#include <linux/dma-mapping.h>
-#include <linux/interrupt.h>
+#include <linux/miscdevice.h>
 #include <linux/mutex.h>
-#include <linux/wait.h>
+#include <linux/rwsem.h>
+#include <linux/kref.h>
 #include <linux/io.h>
 
 #define RPP_DRV_NAME		"rpp"
-#define RPP_DRV_VERSION		"1.0.0"
+#define RPP_DRV_VERSION		"2.0.0"
 
-/* Probe accepts a family (verified from rpp_dev.c / FUN_14002266c). See
- * HARDWARE_INTERFACE.md §2. 00C1 = K-series; 00A1 = likely A-series. */
+/* ---- PCI identity (FUN_14002266c: accept set; 0x00D1 explicitly rejected) */
 #define PCI_VENDOR_ID_RPP	0x1F2E
 #define PCI_DEVICE_ID_RPP_A	0x00A1
 #define PCI_DEVICE_ID_RPP_B	0x00B1
-#define PCI_DEVICE_ID_RPP_K	0x00C1	/* this package's firmware/config */
-#define PCI_VENDOR_ID_RPP_ALT	0x16C3	/* prototype board */
+#define PCI_DEVICE_ID_RPP_K	0x00C1	/* the only ID in the shipped INF */
+#define PCI_VENDOR_ID_RPP_ALT	0x16C3
 #define PCI_DEVICE_ID_RPP_ALT	0xABCD
 
-/* BAR indices */
-#define RPP_BAR_MEM		0	/* 128 MB prefetchable (device SRAM / ICCM) */
-#define RPP_BAR_EDMA		2	/* 2 MB non-prefetchable (DesignWare eDMA) */
-#define RPP_BAR_CTRL		4	/* 4 MB non-prefetchable (MPU / mailbox) */
+/*
+ * ---- BARs. Windows stores memory resources in enumeration order into slots
+ * 0/1/2 (FUN_140022d60). All three are 64-bit, so Linux BAR 0/2/4 == slot 0/1/2.
+ * slot-1 length == 2 MB selects the "small bar" layout (devext+0x98).
+ */
+#define RPP_BAR_MEM		0	/* slot 0: 128 MB pref, device memory @ dev addr 0 */
+#define RPP_BAR_EDMA		2	/* slot 1: 2 MB (small) or >=128 MB (normal) */
+#define RPP_BAR_CTRL		4	/* slot 2: 4 MB, DBI window (small bar) */
+#define RPP_SMALL_BAR_LEN	0x200000
 
-/* Device 40-bit Address Space */
-#define RPP_DEV_ADDR_BASE	0x10000000000ULL
-#define RPP_DEV_ICCM_BASE	0x10100000000ULL
-#define RPP_DEV_FW_LOAD_ADDR	0x1010100000ULL
-#define RPP_DEV_CONFIG_ADDR	0x101004fd00ULL
-#define RPP_DEV_MAILBOX_STATUS	0x101004fffcULL
-#define RPP_DEV_MPU_PC		0x1010026000ULL
-#define RPP_DEV_MPU_ERR		0x101004ffd4ULL
+/*
+ * ---- DesignWare PCIe controller (DBI) space. Device address 0x7000000.
+ *   small bar: BAR4 + off   (BAR4 maps dev 0x7000000..0x73FFFFF)
+ *   normal bar: BAR2 + 0x7000000 + off
+ * Sub-blocks (offsets inside DBI):
+ *   0x000000  endpoint's own PCI config space (MSI cap at 0x50)
+ *   0x300000  iATU, unrolled (D0 entry FUN_14000499c)
+ *   0x380000  eDMA, unrolled (RppInitializeDMA FUN_140023508)
+ */
+#define RPP_DBI_DEV_ADDR	0x7000000
+#define RPP_DBI_IATU		0x300000
+#define RPP_DBI_EDMA		0x380000
 
-/* Firmware / Handshake Constants */
-#define RPP_MAGIC_HEADER	0x0000CACC
-#define RPP_FW_STATUS_READY	0x0000ABCD
-#define RPP_FW_TRIGGER_BOOT	0x0000BEEF
+/* iATU inbound region 0 (FUN_14000499c): BAR0 -> device address 0 */
+#define RPP_IATU_IB0_CTRL1	(RPP_DBI_IATU + 0x100)
+#define RPP_IATU_IB0_CTRL2	(RPP_DBI_IATU + 0x104)
+#define RPP_IATU_IB0_LTAR_LO	(RPP_DBI_IATU + 0x114)
+#define RPP_IATU_IB0_LTAR_HI	(RPP_DBI_IATU + 0x118)
+#define RPP_IATU_CTRL2_EN_BAR0	0xC0000000	/* REGION_EN | BAR_MATCH_MODE, BAR 0 */
 
-/* Synopsys DesignWare eDMA v0 Unrolled Register Offsets (BAR 2) */
-#define DW_EDMA_CTRL			0x008	/* [3:0] wr channels, [19:16] rd channels */
-#define DW_EDMA_WRITE_ENGINE_EN		0x00C	/* 1=enable, 0=disable */
-#define DW_EDMA_WRITE_DOORBELL		0x010	/* [2:0] channel, [31] abort */
-#define DW_EDMA_READ_ENGINE_EN		0x02C	/* 1=enable, 0=disable */
-#define DW_EDMA_READ_DOORBELL		0x030	/* [2:0] channel, [31] abort */
-#define DW_EDMA_WRITE_INT_STATUS	0x04C
-#define DW_EDMA_WRITE_DONE_IMWR_LOW	0x060
-#define DW_EDMA_WRITE_DONE_IMWR_HIGH	0x064
-#define DW_EDMA_WRITE_ABORT_IMWR_LOW	0x068
-#define DW_EDMA_WRITE_ABORT_IMWR_HIGH	0x06C
-#define DW_EDMA_WRITE_CH0_IMWR_DATA	0x070	/* 16-bit per channel: + ch*2 */
-#define DW_EDMA_READ_INT_STATUS		0x0A0
-#define DW_EDMA_READ_DONE_IMWR_LOW	0x0CC
-#define DW_EDMA_READ_DONE_IMWR_HIGH	0x0D0
-#define DW_EDMA_READ_ABORT_IMWR_LOW	0x0D4
-#define DW_EDMA_READ_ABORT_IMWR_HIGH	0x0D8
-#define DW_EDMA_READ_CH0_IMWR_DATA	0x0DC	/* 16-bit per channel: + ch*2 */
+/* DBI mirror of the endpoint MSI capability (FUN_14000499c) */
+#define RPP_DBI_MSI_ADDR_LO	0x54
+#define RPP_DBI_MSI_ADDR_HI	0x58
+#define RPP_DBI_MSI_DATA	0x5c
 
-/* eDMA register-block base within the BAR (RppInitializeDMA, §15) */
-#define RPP_EDMA_OFF_SMALL		0x380000	/* small-bar: inside BAR4 */
-#define RPP_EDMA_OFF_NORMAL		0x7380000	/* normal-bar: inside BAR2 */
+/* Normal-bar only (FUN_14000499c tail, BAR4 + 0x21018). Meaning unknown. */
+#define RPP_CTRL_REG_21018	0x21018
+#define RPP_CTRL_21018_VAL	0x0707071F
 
-/* Interrupt status/clear (engine-level, relative to eDMA base; clear value
- * 0xf000f = done bits[3:0] + abort bits[19:16] for up to 4 channels) */
+/* PCIe config offsets used by Windows (cap list: 0x50 MSI, 0x70 PCIe) */
+#define RPP_CFG_LNKCAP		0x7c
+#define RPP_CFG_LNKSTA		0x80	/* dword: LnkCtl | LnkSta << 16 */
+#define RPP_CFG_LNKCTL2		0xa0
+#define RPP_CFG_GEN2_CTRL	0x80c	/* DW port logic; bit 17 = directed speed change */
+#define RPP_GEN2_DIRECT_SPEED	BIT(17)
+
+/* ---- eDMA (DW "unrolled" map; offsets relative to DBI+0x380000) */
+#define DW_EDMA_CTRL			0x008	/* [3:0] wr chans, [19:16] rd chans (FUN_140005a84) */
+#define DW_EDMA_WRITE_ENGINE_EN		0x00C	/* FUN_1400060a8 */
+#define DW_EDMA_WRITE_DOORBELL		0x010	/* [2:0] ch, [31] abort (FUN_140005ec0) */
+#define DW_EDMA_WRITE_ARB_LO		0x018	/* 5-bit weight / ch 0-3 (FUN_14000622c) */
+#define DW_EDMA_WRITE_ARB_HI		0x01C	/* ch 4-7 */
+#define DW_EDMA_READ_ENGINE_EN		0x02C
+#define DW_EDMA_READ_DOORBELL		0x030
+#define DW_EDMA_READ_ARB_LO		0x038
+#define DW_EDMA_READ_ARB_HI		0x03C
+#define DW_EDMA_WRITE_INT_STATUS	0x04C	/* done [7:0], abort [23:16] */
 #define DW_EDMA_WRITE_INT_CLEAR		0x058
-#define DW_EDMA_READ_INT_CLEAR		0x0ac
-#define DW_EDMA_INT_CLEAR_ALL		0x000f000f
+#define DW_EDMA_WRITE_DONE_IMWR_LO	0x060	/* FUN_140006038 */
+#define DW_EDMA_WRITE_DONE_IMWR_HI	0x064
+#define DW_EDMA_WRITE_ABORT_IMWR_LO	0x068
+#define DW_EDMA_WRITE_ABORT_IMWR_HI	0x06C
+#define DW_EDMA_WRITE_CH_IMWR_DATA	0x070	/* u16 per channel (FUN_140006088) */
+#define DW_EDMA_READ_INT_STATUS		0x0A0
+#define DW_EDMA_READ_INT_CLEAR		0x0AC
+#define DW_EDMA_READ_DONE_IMWR_LO	0x0CC
+#define DW_EDMA_READ_DONE_IMWR_HI	0x0D0
+#define DW_EDMA_READ_ABORT_IMWR_LO	0x0D4
+#define DW_EDMA_READ_ABORT_IMWR_HI	0x0D8
+#define DW_EDMA_READ_CH_IMWR_DATA	0x0DC
+#define DW_EDMA_INT_CLEAR_ALL		0x000F000F	/* FUN_1400050d8 tail */
 
-/* Channel Register Spacing */
-#define DW_EDMA_CH_STRIDE		0x200
+/* Per-channel block: write ch n @ 0x200 + n*0x200, read ch n @ 0x300 + n*0x200 */
 #define DW_EDMA_WR_CH_BASE		0x200
 #define DW_EDMA_RD_CH_BASE		0x300
+#define DW_EDMA_CH_STRIDE		0x200
+#define DW_EDMA_CH_CONTROL1		0x00	/* status in [6:5] (FUN_140005a98) */
+#define DW_EDMA_CH_CONTROL1_HI		0x04
+#define DW_EDMA_CH_SIZE			0x08	/* FUN_1400062a8 */
+#define DW_EDMA_CH_SAR_LO		0x0C	/* FUN_1400061e0 */
+#define DW_EDMA_CH_SAR_HI		0x10
+#define DW_EDMA_CH_DAR_LO		0x14	/* FUN_140005ee8 */
+#define DW_EDMA_CH_DAR_HI		0x18
+#define DW_EDMA_CH_LLP_LO		0x1C	/* FUN_140005b58 (read back only) */
+#define DW_EDMA_CH_LLP_HI		0x20
+#define DW_EDMA_CTRL1_SINGLE		0x04000018 /* FUN_140005dec(mode 0) */
+#define DW_EDMA_CTRL1_LL		0x04000300 /* FUN_140005dec(mode 1), LL path */
+#define DW_EDMA_CS_RUNNING		1
+#define DW_EDMA_CS_HALTED		2
+#define DW_EDMA_MAX_XFER		0x4000000	/* FUN_140008200: size-1 <= 0x3FFFFFF */
+#define DW_EDMA_MAX_CH			8
 
-/* Register offsets within channel block — standard DW eDMA unrolled layout,
- * verified from FUN_140005dec/62a8/61e0/5ee8 (HARDWARE_INTERFACE.md §11).
- * CONTROL1 at +0x00 also carries the done status in bits[6:5] (FUN_140005a98). */
-#define DW_EDMA_CH_CONTROL1		0x000
-#define DW_EDMA_CH_CONTROL1_HIGH	0x004
-#define DW_EDMA_CH_SIZE			0x008
-#define DW_EDMA_CH_SAR_LOW		0x00C
-#define DW_EDMA_CH_SAR_HIGH		0x010
-#define DW_EDMA_CH_DAR_LOW		0x014
-#define DW_EDMA_CH_DAR_HIGH		0x018
-#define DW_EDMA_CH_LLP_LOW		0x01C	/* unused in single-block mode */
-#define DW_EDMA_CH_LLP_HIGH		0x020
+/* engine selector (Windows "dirc"): engines are named from the device side */
+#define RPP_ENGINE_WRITE	0	/* device -> host */
+#define RPP_ENGINE_READ		1	/* host -> device */
 
-#define DW_EDMA_CH_CTRL_SINGLE		0x04000018 /* CONTROL1 for a single-block xfer (FUN_140005dec, param=0) */
+/* rpp_mpu_xfer direction (FUN_14000f3a0 param 5) */
+#define RPP_XFER_READ		0	/* device -> host */
+#define RPP_XFER_WRITE		1	/* host -> device */
 
-/* DW eDMA Linked-List Descriptor Element (24 bytes / 6 dwords) */
-struct rpp_edma_desc {
-	__le32 ctrl;		/* bit 0: Cycle bit, bit 2: Link element, bits 3..4: TC/Int */
-	__le32 size;		/* byte count */
-	__le32 sar_low;		/* source address low */
-	__le32 sar_high;	/* source address high */
-	__le32 dar_low;		/* destination address low */
-	__le32 dar_high;	/* destination address high */
-} __packed;
+/* ---- MPU (on-chip RISC-V) device addresses, 40-bit */
+#define RPP_DEV_MPU_BASE	0x1010000000ULL	/* + cmd_base: MPU command block */
+#define RPP_DEV_MPU_PROGRESS	0x1010026000ULL	/* crt0 progress markers 0xFF/FE/FD */
+#define RPP_DEV_CONFIG_ADDR	0x101004FD00ULL	/* active config record (0x40 B) */
+#define RPP_DEV_BL_INFO		0x101004FE00ULL	/* bootloader info (0x40 B) */
+#define RPP_DEV_VERSION_INFO	0x101004FF80ULL	/* version block (FUN_14000e45c) */
+#define RPP_DEV_MPU_ERR		0x101004FFD4ULL
+#define RPP_DEV_MAILBOX_STATUS	0x101004FFFCULL	/* firmware_status */
 
-#define RPP_DESC_CTRL_CB	BIT(0)
-#define RPP_DESC_CTRL_LINK	BIT(2)
-#define RPP_DESC_CTRL_LIE	BIT(3)
-#define RPP_DESC_CTRL_RIE	BIT(4)
+#define RPP_MPU_INFO_SIZE	0x40
+#define RPP_BL_INFO_MAGIC	0xCAFD		/* u16 @ bl_info+0 */
+#define RPP_FW_STATUS_BUSY	0xFEEA
+#define RPP_FW_STATUS_WAIT_FW	0xFEEB
+#define RPP_FW_STATUS_READY	0xABCD
+#define RPP_FW_TRIGGER_BOOT	0xBEEF
 
-/* Blob Header Format (firmware.bin and config.bin) */
-struct rpp_blob_hdr {
-	__le32 magic;		/* 0x0000CACC */
-	__le32 crc;
-	__le32 version;
-	__le32 hdr_size;	/* 0x40 */
-	__le32 target_addr;
-	__le32 flags;
-	__u8 reserved[40];
-} __packed;
+/* Device-side window the bulk DMA ioctls may touch (FUN_14001ffac/20898) */
+#define RPP_DMA_DEV_LIMIT	0x20000000ULL
 
-/* IOCTL Definitions */
-#define RPP_IOCTL_MAGIC		0x22
-
-#define RPP_IOCTL_PING		_IO(RPP_IOCTL_MAGIC, 0x00)
-#define RPP_IOCTL_MAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x01, struct rpp_bar_map)
-#define RPP_IOCTL_GET_HW_PARAM	_IOWR(RPP_IOCTL_MAGIC, 0x02, struct rpp_hw_params)
-#define RPP_IOCTL_UNMAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x03, struct rpp_bar_map)
-#define RPP_IOCTL_DMA_WRITE	_IOW(RPP_IOCTL_MAGIC, 0x17, struct rpp_dma_xfer)
-#define RPP_IOCTL_DMA_READ	_IOWR(RPP_IOCTL_MAGIC, 0x18, struct rpp_dma_xfer)
-
-struct rpp_bar_map {
-	__u8  status;		/* bit 0 = mapped */
-	__u8  bar_index;	/* 0, 1, or 2 */
-	__u16 reserved;
-	__u32 length;		/* BAR size */
-	__u64 phys_addr;	/* Physical address */
-	__u64 kern_va;		/* Kernel address */
-	__u64 user_va;		/* User virtual address */
-	__u64 handle;
-};
-
-struct rpp_hw_params {
-	__u64 subcmd;		/* 1=BDF, 2=SmallBAR, 4=Sizes, 5=MPU status, 8=caps */
-	union {
-		char bdf[64];
-		__u64 bar_sizes[6];
-		__u64 mpu_version_block[8];
-		struct {
-			__u64 pcie_link_status;
-			__u64 ready_flags;
-			__u64 dma_info;
-		} caps;
-		__u64 raw[16];
-	} data;
-};
-
-struct rpp_dma_xfer {
-	__u32 flags;
-	__u32 size;		/* bytes */
-	__u32 host_offset;
-	__u32 reserved1;
-	__u64 host_addr;	/* user virtual address */
-	__u64 dev_addr;		/* device offset */
-	__u32 reserved2;
-	__u32 mem_size;
-	__u64 reserved3;
-	__u8  mode;		/* 2 or 3 */
-	__u8  channel;		/* 0..7 */
-	__u8  pad[6];
-};
-
-/* Driver internal structures */
-struct rpp_edma_chan {
-	int id;
-	int dir;		/* 0 = write (H2D), 1 = read (D2H) */
-	struct rpp_edma_desc *desc_ring;
-	dma_addr_t desc_phys;
-	struct mutex lock;
-	wait_queue_head_t wq;
-	bool completed;
-	int status;
-};
+/* ---- devext+0xf78 flags */
+#define RPP_READY_LINK		BIT(0)	/* PCIe link/command register sane */
+#define RPP_READY_FW		BIT(1)	/* firmware load succeeded */
 
 struct rpp_dev {
+	struct kref ref;
 	struct pci_dev *pdev;
 	struct device *dev;
-	struct cdev cdev;
-	dev_t devt;
-	struct class *class;
+	int id;
+	char name[16];
+	struct miscdevice misc;
 
-	/* BARs */
-	void __iomem *bar0;	/* Device memory / SRAM */
-	resource_size_t bar0_phys;
-	resource_size_t bar0_len;
+	/* teardown: ioctl/mmap take this for read, remove for write */
+	struct rw_semaphore lifetime;
+	bool dead;
 
-	void __iomem *bar2;	/* eDMA registers */
-	resource_size_t bar2_phys;
-	resource_size_t bar2_len;
+	/* mmap revocation: all opens share one address_space (see rpp_cdev.c) */
+	struct mutex open_lock;
+	unsigned int open_count;
+	struct inode *map_inode;
 
-	void __iomem *bar4;	/* MPU / control */
-	resource_size_t bar4_phys;
-	resource_size_t bar4_len;
+	void __iomem *bar[6];
+	resource_size_t bar_phys[6];
+	resource_size_t bar_len[6];
+	bool small_bar;
+	void __iomem *dbi;	/* DesignWare DBI base (see above) */
+	void __iomem *edma;	/* dbi + RPP_DBI_EDMA */
 
-	/* eDMA register block. NOT at a BAR base: RppInitializeDMA (FUN_140023508)
-	 * places it at BAR4+0x380000 on a small-bar board (BAR2==2MB, this card) or
-	 * BAR2+0x7380000 on a normal-bar board. All DW_EDMA_* offsets are relative
-	 * to this. See HARDWARE_INTERFACE.md §15. */
-	void __iomem *edma;
+	/* eDMA */
+	u8 num_wr_chans, num_rd_chans;
+	struct mutex xfer_lock[2];	/* per direction, devext+0xe50 (rd) / +0xe20 (wr) */
+	u64 imwr_addr;			/* devext+0x8b0 */
+	u16 imwr_data;			/* devext+0x8b8 */
+	int irq;
+	unsigned long irq_count;
 
-	/* eDMA state */
-	u8 num_wr_chans;
-	u8 num_rd_chans;
-	struct rpp_edma_chan wr_chans[8];
-	struct rpp_edma_chan rd_chans[8];
-
-	/* Mutexes for MPU mailbox */
-	struct mutex mpu_wr_lock;
-	struct mutex mpu_rd_lock;
-
-	/* Flags */
-	u32 ready_flags;
+	/* MPU / firmware */
+	u32 ready_flags;		/* devext+0xf78 */
 	bool fw_loaded;
-
-	/* Buffer for MPU version info */
-	u8 mpu_info[64];
+	u16 chip_id;			/* devext+0xee */
+	u32 cfg_version;		/* devext+0xfc0 */
+	u32 cmd_base;			/* devext+0xfc4 */
+	u32 max_freq;			/* devext+0xfd4 */
+	u8 mpu_info[RPP_MPU_INFO_SIZE];	/* devext+0xe8, bl info block */
+	u8 version_info[RPP_MPU_INFO_SIZE]; /* devext+0xa8 */
 };
 
-/* Function prototypes */
+/* rpp_edma.c */
 int rpp_edma_init(struct rpp_dev *rdev);
-void rpp_edma_cleanup(struct rpp_dev *rdev);
-int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len, int dir, int timeout_ms);
+void rpp_edma_quiesce(struct rpp_dev *rdev);
+irqreturn_t rpp_edma_irq(int irq, void *data);
+int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
+		  u32 len, u32 timeout);
+int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
+		 int dir, u32 timeout);
+
+/* rpp_firmware.c */
 int rpp_load_firmware(struct rpp_dev *rdev);
-int rpp_cdev_init(struct rpp_dev *rdev);
-void rpp_cdev_cleanup(struct rpp_dev *rdev);
+
+/* rpp_cdev.c */
+int rpp_cdev_register(struct rpp_dev *rdev);
+void rpp_cdev_unregister(struct rpp_dev *rdev);
+void rpp_dev_put(struct rpp_dev *rdev);
+
+static inline u32 rpp_dbi_read(struct rpp_dev *rdev, u32 off)
+{
+	return ioread32(rdev->dbi + off);
+}
+
+static inline void rpp_dbi_write(struct rpp_dev *rdev, u32 off, u32 val)
+{
+	iowrite32(val, rdev->dbi + off);
+}
 
 #endif /* _RPP_DRV_H_ */

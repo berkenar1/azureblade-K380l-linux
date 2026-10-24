@@ -1,141 +1,278 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Firmware loading and handshake protocol for RPP / AzureBlade
+ * MPU firmware load + boot handshake. Line-for-line port of Windows
+ * rpp_firmware_load (FUN_14000c348); see HARDWARE_INTERFACE.md §5 for the
+ * decoded protocol. Blob parsing (CRC, element chains, config record
+ * selection) lives in rpp_blob.c and is unit-tested on the host.
+ *
+ * Protocol (all accesses are eDMA transfers via rpp_mpu_xfer):
+ *   1. read 0x40 bootloader-info block @0x101004fe00. u16 magic must be 0xCAFD,
+ *      otherwise "old version mpu code ... not support load firmware" and the
+ *      driver continues WITHOUT loading (returns success).
+ *      chip id = u16 @+6, initial max_freq = ((u32@+0xc >> 12) & 0xfff) * 2.
+ *   2. poll status @0x101004fffc every 10 ms while it reads 0xFEEA (max 50x).
+ *      0xFEEB = bootloader waiting for firmware -> load (3..6)
+ *      0xABCD = firmware already running -> read 0x40 config record back from
+ *               0x101004fd00, parse it, done
+ *      other  = "unknown firmware status" -> fail
+ *   3. config: signed element + 0x100-byte signature element (chip-matched)
+ *   4. firmware: 0x40 header (hdr+0x14 = sel & 0xf) -> 0x10100410c0, then
+ *      payload/signature element pairs
+ *   5. write 0xBEEF to 0x101004fffc
+ *   6. poll 0x101004fffc every 10 ms for 0xABCD (max 100x); on timeout read
+ *      MPU progress marker @0x1010026000 and error code @0x101004ffd4
  */
 
 #include "rpp_drv.h"
+#include "rpp_blob.h"
 #include <linux/firmware.h>
 #include <linux/delay.h>
+#include <linux/slab.h>
+#include <linux/module.h>
 
 #define FW_NAME_CODE		"rpp/firmware.bin"
 #define FW_NAME_CONFIG		"rpp/config.bin"
 
+/* Windows: HKLM\...\Rpp\Parameters\WorkingModeConfig (FUN_140002398).
+ * < 4 overrides the low nibble of the config record's mode selector. */
+static uint workmode = 0xffffffff;
+module_param(workmode, uint, 0444);
+MODULE_PARM_DESC(workmode, "WorkingModeConfig override (0-3), default: from config.bin");
+
+static int mpu_read32(struct rpp_dev *rdev, u64 addr, u32 *val)
+{
+	__le32 v = 0;
+	int ret = rpp_mpu_xfer(rdev, addr, &v, 4, RPP_XFER_READ, 1000);
+
+	*val = le32_to_cpu(v);
+	return ret;
+}
+
+static int mpu_write32(struct rpp_dev *rdev, u64 addr, u32 val)
+{
+	__le32 v = cpu_to_le32(val);
+
+	return rpp_mpu_xfer(rdev, addr, &v, 4, RPP_XFER_WRITE, 1000);
+}
+
+static void apply_cfg_info(struct rpp_dev *rdev, const struct rpp_cfg_info *ci)
+{
+	rdev->cfg_version = ci->version;
+	if (ci->has_info) {
+		rdev->cmd_base = ci->cmd_base;
+		rdev->max_freq = ci->max_freq;
+	}
+}
+
+static int run_plan(struct rpp_dev *rdev, const u8 *blob,
+		    const struct rpp_blob_plan *plan, const char *what)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < plan->n; i++) {
+		const struct rpp_blob_xfer *x = &plan->x[i];
+
+		ret = rpp_mpu_xfer(rdev, x->dev_addr, (void *)(blob + x->off),
+				   x->len, RPP_XFER_WRITE, x->timeout);
+		if (ret) {
+			dev_err(rdev->dev, "xfer %s element %u (%#x B -> %#llx) failed: %d\n",
+				what, i, x->len, x->dev_addr, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int load_config(struct rpp_dev *rdev, u32 *fw_sel)
+{
+	const struct firmware *fw;
+	struct rpp_blob_plan *plan;
+	struct rpp_cfg_info ci;
+	u8 *copy;
+	int ret;
+
+	ret = request_firmware(&fw, FW_NAME_CONFIG, rdev->dev);
+	if (ret) {
+		dev_err(rdev->dev, "request_firmware(%s) failed: %d\n", FW_NAME_CONFIG, ret);
+		return ret;
+	}
+	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
+	/* raw v4 configs are patched in place before upload, so work on a copy */
+	copy = kmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (!plan || !copy) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	ret = rpp_blob_plan_config(copy, fw->size, rdev->chip_id, workmode, plan, &ci);
+	if (ret) {
+		dev_err(rdev->dev, "config.bin rejected (%d)%s\n", ret,
+			ret == -EBADMSG ? ": damaged (CRC)" : "");
+		goto out;
+	}
+	if (le32_to_cpup((__le32 *)copy) != RPP_BLOB_MAGIC && ci.version > 3 && workmode < 4) {
+		__le32 *sel = (__le32 *)(copy + plan->x[0].off + 0x28);
+
+		*sel = cpu_to_le32(ci.sel);
+	}
+	dev_info(rdev->dev, "config: version %u chip %#x cmd_base %#x max_freq %u\n",
+		 ci.version, ci.chip, ci.cmd_base, ci.max_freq);
+	ret = run_plan(rdev, copy, plan, "config");
+	if (!ret) {
+		apply_cfg_info(rdev, &ci);
+		*fw_sel = ci.fw_sel;
+	}
+out:
+	kfree(copy);
+	kfree(plan);
+	release_firmware(fw);
+	return ret;
+}
+
+static int load_code(struct rpp_dev *rdev, u32 fw_sel)
+{
+	const struct firmware *fw;
+	struct rpp_blob_plan *plan;
+	u32 poff, pval;
+	u8 *copy;
+	int ret;
+
+	ret = request_firmware(&fw, FW_NAME_CODE, rdev->dev);
+	if (ret) {
+		dev_err(rdev->dev, "request_firmware(%s) failed: %d\n", FW_NAME_CODE, ret);
+		return ret;
+	}
+	plan = kzalloc(sizeof(*plan), GFP_KERNEL);
+	copy = kmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (!plan || !copy) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = rpp_blob_plan_firmware(copy, fw->size, fw_sel, plan, &poff, &pval);
+	if (ret) {
+		dev_err(rdev->dev, "firmware.bin rejected (%d)%s\n", ret,
+			ret == -EBADMSG ? ": damaged (CRC)" :
+			ret == -EFBIG ? ": exceeds ICCM space" : "");
+		goto out;
+	}
+	if (poff)	/* patched after the CRC check, exactly like Windows */
+		*(__le32 *)(copy + poff) = cpu_to_le32(pval);
+	ret = run_plan(rdev, copy, plan, "firmware");
+out:
+	kfree(copy);
+	kfree(plan);
+	release_firmware(fw);
+	return ret;
+}
+
 int rpp_load_firmware(struct rpp_dev *rdev)
 {
-	const struct firmware *fw_code = NULL;
-	const struct firmware *fw_cfg = NULL;
-	const struct rpp_blob_hdr *hdr_code;
-	const struct rpp_blob_hdr *hdr_cfg;
-	u32 status = 0;
-	u32 trigger = RPP_FW_TRIGGER_BOOT;
-	int ret;
-	int iter;
+	u8 *info;
+	u32 status = 0, fw_sel = 0;
+	int ret, i;
 
-	/* 1. Check if firmware is already loaded and running */
-	ret = rpp_mpu_xfer(rdev, RPP_DEV_MAILBOX_STATUS, &status, sizeof(status), 0 /* read */, 1000);
-	if (ret == 0 && status == RPP_FW_STATUS_READY) {
-		dev_info(rdev->dev, "Firmware already loaded and running on MPU (status=0x%08x)\n", status);
-		rdev->fw_loaded = true;
-		rdev->ready_flags |= 1;
-		/* Read MPU version / status block (64 bytes) */
-		rpp_mpu_xfer(rdev, 0x101004fe00ULL, rdev->mpu_info, 64, 0, 1000);
-		return 0;
-	}
+	rdev->fw_loaded = false;
 
-	dev_info(rdev->dev, "Loading MPU firmware and configuration blobs...\n");
-
-	/* 2. Request firmware blobs from userspace/filesystem */
-	ret = request_firmware(&fw_cfg, FW_NAME_CONFIG, rdev->dev);
+	/* 1. bootloader info block */
+	info = kzalloc(RPP_MPU_INFO_SIZE, GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	ret = rpp_mpu_xfer(rdev, RPP_DEV_BL_INFO, info, RPP_MPU_INFO_SIZE,
+			   RPP_XFER_READ, 10000);
 	if (ret) {
-		dev_err(rdev->dev, "Failed to load %s (error %d)\n", FW_NAME_CONFIG, ret);
-		return ret;
+		dev_err(rdev->dev, "xfer bl config info from mpu failed: %d\n", ret);
+		goto out;
 	}
-
-	ret = request_firmware(&fw_code, FW_NAME_CODE, rdev->dev);
-	if (ret) {
-		dev_err(rdev->dev, "Failed to load %s (error %d)\n", FW_NAME_CODE, ret);
-		release_firmware(fw_cfg);
-		return ret;
+	memcpy(rdev->mpu_info, info, RPP_MPU_INFO_SIZE);
+	if (le16_to_cpup((__le16 *)info) != RPP_BL_INFO_MAGIC) {
+		/* Windows logs and returns SUCCESS here without loading. */
+		dev_warn(rdev->dev, "old version mpu code %#x, not support load firmware\n",
+			 le32_to_cpup((__le32 *)info));
+		ret = 0;
+		goto out;
 	}
+	rdev->chip_id = le16_to_cpup((__le16 *)(info + 6));
+	rdev->max_freq = ((le32_to_cpup((__le32 *)(info + 0xc)) >> 12) & 0xfff) * 2;
+	dev_info(rdev->dev, "bootloader: chip id %#x\n", rdev->chip_id);
 
-	/* Validate headers */
-	if (fw_cfg->size < sizeof(struct rpp_blob_hdr) ||
-	    fw_code->size < sizeof(struct rpp_blob_hdr)) {
-		dev_err(rdev->dev, "Firmware blobs too small\n");
-		ret = -EINVAL;
-		goto out_release;
-	}
-
-	hdr_cfg = (const struct rpp_blob_hdr *)fw_cfg->data;
-	hdr_code = (const struct rpp_blob_hdr *)fw_code->data;
-
-	if (le32_to_cpu(hdr_cfg->magic) != RPP_MAGIC_HEADER ||
-	    le32_to_cpu(hdr_code->magic) != RPP_MAGIC_HEADER) {
-		dev_err(rdev->dev, "Invalid firmware magic (cfg=0x%x, code=0x%x)\n",
-			le32_to_cpu(hdr_cfg->magic), le32_to_cpu(hdr_code->magic));
-		ret = -EINVAL;
-		goto out_release;
-	}
-
-	dev_info(rdev->dev, "Config blob size %zu B, Firmware blob size %zu B\n",
-		 fw_cfg->size, fw_code->size);
-
-	/* 3. Stream config.bin payload to RPP_DEV_CONFIG_ADDR (0x101004fd00) */
-	{
-		size_t cfg_payload_sz = fw_cfg->size - sizeof(struct rpp_blob_hdr);
-		if (cfg_payload_sz > 0x100)
-			cfg_payload_sz = 0x100;
-
-		ret = rpp_mpu_xfer(rdev, RPP_DEV_CONFIG_ADDR,
-				   (void *)(fw_cfg->data + sizeof(struct rpp_blob_hdr)),
-				   cfg_payload_sz, 1 /* write */, 2000);
+	/* 2. wait out 0xFEEA (bootloader busy) */
+	for (i = 0; i < 50; i++) {
+		ret = mpu_read32(rdev, RPP_DEV_MAILBOX_STATUS, &status);
 		if (ret) {
-			dev_err(rdev->dev, "Failed to write config blob to device (error %d)\n", ret);
-			goto out_release;
+			dev_err(rdev->dev, "xfer firmware status from mpu failed: %d\n", ret);
+			goto out;
 		}
-	}
-
-	/* 4. Stream firmware.bin payload to RPP_DEV_FW_LOAD_ADDR (0x1010100000) */
-	{
-		size_t code_payload_sz = fw_code->size - sizeof(struct rpp_blob_hdr);
-
-		ret = rpp_mpu_xfer(rdev, RPP_DEV_FW_LOAD_ADDR,
-				   (void *)(fw_code->data + sizeof(struct rpp_blob_hdr)),
-				   code_payload_sz, 1 /* write */, 10000);
-		if (ret) {
-			dev_err(rdev->dev, "Failed to write firmware code to ICCM (error %d)\n", ret);
-			goto out_release;
-		}
-	}
-
-	/* 5. Trigger boot by writing 0x0000BEEF to RPP_DEV_MAILBOX_STATUS */
-	dev_info(rdev->dev, "Triggering MPU boot (writing 0x%04x)...\n", trigger);
-	ret = rpp_mpu_xfer(rdev, RPP_DEV_MAILBOX_STATUS, &trigger, sizeof(trigger), 1 /* write */, 1000);
-	if (ret) {
-		dev_err(rdev->dev, "Failed to write boot trigger to mailbox (error %d)\n", ret);
-		goto out_release;
-	}
-
-	/* 6. Poll for ready status 0x0000ABCD */
-	for (iter = 0; iter < 100; iter++) {
+		if (status != RPP_FW_STATUS_BUSY)
+			break;
 		msleep(10);
-		status = 0;
-		ret = rpp_mpu_xfer(rdev, RPP_DEV_MAILBOX_STATUS, &status, sizeof(status), 0 /* read */, 1000);
-		if (ret == 0 && status == RPP_FW_STATUS_READY) {
-			dev_info(rdev->dev, "MPU firmware booted successfully! (status=0x%04x after %d ms)\n",
-				 status, (iter + 1) * 10);
-			rdev->fw_loaded = true;
-			rdev->ready_flags |= 1;
+	}
+	dev_info(rdev->dev, "firmware status: %#x\n", status);
 
-			/* Read MPU version/status block */
-			rpp_mpu_xfer(rdev, 0x101004fe00ULL, rdev->mpu_info, 64, 0, 1000);
-			ret = 0;
-			goto out_release;
+	if (status == RPP_FW_STATUS_READY) {
+		u8 *rec = kzalloc(0x40, GFP_KERNEL);
+		struct rpp_cfg_info ci;
+
+		if (!rec) {
+			ret = -ENOMEM;
+			goto out;
 		}
+		ret = rpp_mpu_xfer(rdev, RPP_DEV_CONFIG_ADDR, rec, 0x40, RPP_XFER_READ, 1000);
+		if (!ret) {
+			rpp_blob_parse_record(rec, &ci);
+			apply_cfg_info(rdev, &ci);
+			rdev->fw_loaded = true;
+			dev_info(rdev->dev, "firmware already loaded (config version %u)\n",
+				 ci.version);
+		}
+		kfree(rec);
+		goto out;
+	}
+	if (status != RPP_FW_STATUS_WAIT_FW) {
+		dev_err(rdev->dev, "unknown firmware status %#x\n", status);
+		ret = -EIO;
+		goto out;
 	}
 
-	/* Boot failed or timed out: diagnostic readout */
-	dev_err(rdev->dev, "MPU boot timed out! Mailbox status=0x%08x\n", status);
+	/* 3 + 4. config then firmware */
+	ret = load_config(rdev, &fw_sel);
+	if (ret)
+		goto out;
+	ret = load_code(rdev, fw_sel);
+	if (ret)
+		goto out;
+
+	/* 5. boot */
+	ret = mpu_write32(rdev, RPP_DEV_MAILBOX_STATUS, RPP_FW_TRIGGER_BOOT);
+	if (ret) {
+		dev_err(rdev->dev, "write firmware_status failed: %d\n", ret);
+		goto out;
+	}
+
+	/* 6. wait for ready */
+	for (i = 0; i < 100; i++) {
+		msleep(10);
+		ret = mpu_read32(rdev, RPP_DEV_MAILBOX_STATUS, &status);
+		if (ret) {
+			dev_err(rdev->dev, "xfer firmware_status failed: %d\n", ret);
+			goto out;
+		}
+		if (status == RPP_FW_STATUS_READY) {
+			rdev->fw_loaded = true;
+			dev_info(rdev->dev, "MPU firmware booted (%d ms)\n", (i + 1) * 10);
+			goto out;
+		}
+	}
 	{
-		u32 mpu_pc = 0, mpu_err = 0;
-		rpp_mpu_xfer(rdev, RPP_DEV_MPU_PC, &mpu_pc, sizeof(mpu_pc), 0, 1000);
-		rpp_mpu_xfer(rdev, RPP_DEV_MPU_ERR, &mpu_err, sizeof(mpu_err), 0, 1000);
-		dev_err(rdev->dev, "MPU Diagnostics: PC=0x%08x, Fault=0x%08x\n", mpu_pc, mpu_err);
+		u32 pc = 0, err = 0;
+
+		mpu_read32(rdev, RPP_DEV_MPU_PROGRESS, &pc);
+		mpu_read32(rdev, RPP_DEV_MPU_ERR, &err);
+		dev_err(rdev->dev, "read firmware_status: %#x (timeout); mpu 0x26000: %#x, 0x4ffd4: %#x\n",
+			status, pc, err);
 	}
 	ret = -ETIMEDOUT;
-
-out_release:
-	release_firmware(fw_code);
-	release_firmware(fw_cfg);
+out:
+	kfree(info);
 	return ret;
 }
