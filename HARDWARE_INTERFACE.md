@@ -562,3 +562,9 @@ Other facts from this function:
 IMWR→MSI target programming (devext `+0xd50..+0xd5c` masks) remains to wire up at
 bring-up, since the exact per-channel IMWR writes depend on the kernel-assigned
 MSI message address.
+
+## Verified on hardware (2026-10-24, VM passthrough, vm/test.sh --card)
+- Full bring-up: DBI id 0xc11f2e, eDMA 4 wr / 4 rd, bootloader 0xFEEB -> MPU ready 0xABCD in 60 ms (H6 holds).
+- Reload path: status 0xABCD -> "already loaded", config record read back (version 4).
+- eDMA host<->device round-trip at dev 0x1000000: 4 B, 4 KB, 1 MB byte-exact (H3, H4, H5 hold).
+- BAR0 mmap at offset X reads the same bytes eDMA wrote to device address X: iATU inbound 0 maps BAR0 -> dev addr 0.
