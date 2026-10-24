@@ -118,18 +118,22 @@ struct rpp_set_param {
 #define RPP_IOCTL_RELEASE	_IO(RPP_IOCTL_MAGIC, 0x15)
 #define RPP_IOCTL_ACQUIRE	_IO(RPP_IOCTL_MAGIC, 0x16)
 
-/* Buffer sizes are the Windows minimums (HARDWARE_INTERFACE.md §7) */
-#ifdef __KERNEL__
-#include <linux/build_bug.h>
-#define RPP_ABI_ASSERT(t, n) static_assert(sizeof(struct t) == (n), #t)
+/*
+ * Buffer sizes are the Windows minimums (HARDWARE_INTERFACE.md §7).
+ * _Static_assert works in the kernel (gnu11) and in gcc/clang C99 too;
+ * C++ uses static_assert.
+ */
+#ifdef __cplusplus
+#define RPP_STATIC_ASSERT(c, m) static_assert(c, m)
 #else
-#include <assert.h>
-#define RPP_ABI_ASSERT(t, n) static_assert(sizeof(struct t) == (n), #t)
+#define RPP_STATIC_ASSERT(c, m) _Static_assert(c, m)
 #endif
+#define RPP_ABI_ASSERT(t, n) RPP_STATIC_ASSERT(sizeof(struct t) == (n), #t)
 RPP_ABI_ASSERT(rpp_bar_map, 0x28);
 RPP_ABI_ASSERT(rpp_hw_params, 0x88);
 RPP_ABI_ASSERT(rpp_dma_xfer, 0x40);
-#define RPP_ABI_OFF(t, f, n) static_assert(__builtin_offsetof(struct t, f) == (n), #t "." #f)
+#define RPP_ABI_OFF(t, f, n) \
+	RPP_STATIC_ASSERT(__builtin_offsetof(struct t, f) == (n), #t "." #f)
 RPP_ABI_OFF(rpp_dma_xfer, size, 0x04);
 RPP_ABI_OFF(rpp_dma_xfer, host_offset, 0x08);
 RPP_ABI_OFF(rpp_dma_xfer, host_addr, 0x10);
