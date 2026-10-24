@@ -25,9 +25,21 @@ static uint stage = 2;
 module_param(stage, uint, 0444);
 MODULE_PARM_DESC(stage, "bring-up depth: 0 map only, 1 +eDMA init, 2 +firmware (default)");
 
-static bool mpu_runtime = true;
-module_param(mpu_runtime, bool, 0444);
-MODULE_PARM_DESC(mpu_runtime, "after firmware boot, read version block and apply default power/frequency (Windows D0EntryPost)");
+/*
+ * MPU runtime commands are OFF by default: a frequency/voltage or power-state
+ * change that the chip does not accept can drop it off the PCIe bus, and the
+ * next CPU MMIO read then raises a fatal machine check on the HOST (seen on
+ * this laptop, even with the card passed through to a VM).
+ *   bit 0: power-state mailbox (0xabcd4405), post-boot "active" + ioctl
+ *   bit 1: frequency mailbox (0xabcd4406), post-boot default + ioctl
+ */
+uint mpu_cmds;
+module_param(mpu_cmds, uint, 0444);
+MODULE_PARM_DESC(mpu_cmds, "enable MPU mailbox commands: bit0 power, bit1 frequency (default 0 = off)");
+
+static uint msi_vecs = 1;
+module_param(msi_vecs, uint, 0444);
+MODULE_PARM_DESC(msi_vecs, "MSI vectors to request (1 = eDMA only, 16 = also MPU msg/notify like Windows)");
 
 /*
  * MSI: Windows asks for up to 16 messages and uses 0 (eDMA), 1 (MPU message,
@@ -40,7 +52,7 @@ static int rpp_setup_irqs(struct rpp_dev *rdev)
 	int n, ret;
 
 	rdev->irq = rdev->irq_msg = rdev->irq_note = -1;
-	n = pci_alloc_irq_vectors(pdev, 1, 16, PCI_IRQ_MSI);
+	n = pci_alloc_irq_vectors(pdev, 1, clamp(msi_vecs, 1u, 16u), PCI_IRQ_MSI);
 	if (n <= 0)
 		return n ? n : -ENOSPC;
 	rdev->nvec = n;
@@ -197,7 +209,7 @@ static int rpp_bring_up(struct rpp_dev *rdev)
 		dev_warn(rdev->dev, "firmware load failed: %d (BAR mmap still available to root)\n", ret);
 	else
 		rdev->ready_flags |= RPP_READY_FW;
-	if (!ret && rdev->fw_loaded && mpu_runtime)
+	if (!ret && rdev->fw_loaded)
 		rpp_mpu_post_boot(rdev);
 
 	/* FUN_1400050d8 tail: clear all eDMA done/abort status */

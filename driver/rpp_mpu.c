@@ -48,6 +48,10 @@
 /* version_info u32 @4 (devext+0xac) >= this: frequency param is encoded */
 #define FREQ_ENCODE_MIN_VER	0x134da7b
 
+extern uint mpu_cmds;	/* rpp_main.c */
+#define CMD_POWER	BIT(0)
+#define CMD_FREQ	BIT(1)
+
 /* (vdd byte, MHz) per selector, read from rpp_drv_win.sys .rdata */
 static const struct { u8 b; u16 mhz; } freq_tab_chip7[16] = {
 	{85, 1000}, {85, 1000}, {85, 960}, {78, 920}, {78, 880}, {78, 820},
@@ -131,6 +135,8 @@ static int set_power_locked(struct rpp_dev *rdev, u32 state)
 		return -EOPNOTSUPP;
 	if (rdev->power_state == state)
 		return 0;
+	if (!(mpu_cmds & CMD_POWER))
+		return -EPERM;
 	ret = mbox_send(rdev, MBOX_POWER, state);
 	if (ret)
 		return ret;
@@ -168,6 +174,8 @@ static int send_freq(struct rpp_dev *rdev, u32 val)
 
 	if (rdev->cfg_version < 3)
 		return -EOPNOTSUPP;
+	if (!(mpu_cmds & CMD_FREQ))
+		return -EPERM;
 	ret = mbox_send(rdev, MBOX_FREQ, val);
 	if (ret || rdev->cmd_base != CMD_BASE_BAR)
 		return ret;	/* DMA path: Windows does not wait for an ack */
@@ -253,6 +261,12 @@ void rpp_mpu_post_boot(struct rpp_dev *rdev)
 			      RPP_MPU_INFO_SIZE, RPP_XFER_READ, 100000))
 		dev_warn(rdev->dev, "version block read failed\n");
 	dev_info(rdev->dev, "MPU version block: %*ph\n", 16, rdev->version_info);
+
+	if (!mpu_cmds) {
+		/* state the firmware boots in; Windows would now command "active" */
+		dev_info(rdev->dev, "MPU mailbox commands disabled (mpu_cmds=0)\n");
+		return;
+	}
 
 	if (first) {
 		rdev->power_state = 0;
@@ -442,7 +456,7 @@ long rpp_ioctl_set_param(struct rpp_dev *rdev, void __user *uarg)
 long rpp_ioctl_release(struct rpp_dev *rdev)
 {
 	rdev->acquired = false;
-	if (!rdev->fw_loaded || rdev->ev_users)
+	if (!rdev->fw_loaded || rdev->ev_users || !(mpu_cmds & CMD_POWER))
 		return 0;
 	return rpp_mpu_set_power(rdev, rdev->power_req);
 }
@@ -451,7 +465,7 @@ long rpp_ioctl_release(struct rpp_dev *rdev)
 long rpp_ioctl_acquire(struct rpp_dev *rdev)
 {
 	rdev->acquired = true;
-	if (!rdev->fw_loaded || rdev->ev_users)
+	if (!rdev->fw_loaded || rdev->ev_users || !(mpu_cmds & CMD_POWER))
 		return 0;
 	return rpp_mpu_set_power(rdev, 1);
 }

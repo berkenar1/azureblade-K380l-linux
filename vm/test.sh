@@ -58,8 +58,12 @@ if [ $CARD = 1 ]; then
 fi
 
 echo "== boot guest (timeout ${TMO}s) -> $LOG"
-timeout -k 5 "$TMO" qemu-system-x86_64 "${QARGS[@]}" > "$LOG" 2>&1 </dev/null
-RC=$?
+# Guest serial goes through a pipe; each line is fsync'd to the log so it
+# survives if the HOST dies (a card that drops off the bus can take the
+# host down with it, IOMMU or not).
+timeout -k 5 "$TMO" qemu-system-x86_64 "${QARGS[@]}" </dev/null 2>&1 |
+	while IFS= read -r line; do printf '%s\n' "$line" >> "$LOG"; sync "$LOG" 2>/dev/null; done
+RC=${PIPESTATUS[0]}
 
 echo "== verdict"
 FAIL=0

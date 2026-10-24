@@ -180,10 +180,11 @@ int main(int argc, char *argv[])
 		printf(fail ? "[-] DMA data path FAILED\n" : "[+] DMA data path works\n");
 	}
 
-	/* 8. power / freq state (hw_param 6/7), set_param, acquire/release */
+	/* 8. power / freq state (hw_param 6/7), set_param, acquire/release.
+	 * Mailbox commands are opt-in (mpu_cmds=); EPERM means "disabled". */
 	{
 		struct rpp_hw_params p6 = { .subcmd = 6 }, p7 = { .subcmd = 7 };
-		struct rpp_set_param sp = { .selector = RPP_PARAM_POWER };
+		struct rpp_set_param sp = { .selector = RPP_PARAM_POWER, .arg = { 1 } };
 		int ok = 1;
 
 		if (ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6) || ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p7))
@@ -191,6 +192,10 @@ int main(int argc, char *argv[])
 		else
 			printf("[+] power state %llu, freq param %#llx\n",
 			       p6.data.raw[0], p7.data.raw[0]);
+		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp) && errno == EPERM) {
+			printf("[+] MPU mailbox disabled (mpu_cmds=0): power/freq commands skipped\n");
+			goto power_done;
+		}
 		sp.arg[0] = 0;
 		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
 			ok = 0, printf("[-] SET_PARAM power=0: %s\n", strerror(errno));
@@ -211,6 +216,7 @@ int main(int argc, char *argv[])
 			ok = 0, printf("[-] SET_PARAM freq=%#x: %s\n", sp.arg[0], strerror(errno));
 		if (ioctl(fd, RPP_IOCTL_RELEASE) || ioctl(fd, RPP_IOCTL_ACQUIRE))
 			ok = 0, printf("[-] RELEASE/ACQUIRE: %s\n", strerror(errno));
+power_done:
 		sp.selector = 0x12345;
 		if (!ioctl(fd, RPP_IOCTL_SET_PARAM, &sp) || errno != EINVAL)
 			ok = 0, printf("[-] bad selector not rejected\n");
