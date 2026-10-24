@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Edge-case tests for the ported ioctls (0x902 6/7, 0x90a/b, 0x90e,
+ * 0x90f/0x910, 0x914, 0x915/0x916). Runs against the real card or sim=1.
+ * Prints one PASS/FAIL line per case and a final summary.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/eventfd.h>
+#include "../driver/rpp_uapi.h"
+
+static int fd, fails, passes;
+
+#define CASE(name, cond) do { if (cond) { passes++; printf("PASS %s\n", name); } \
+	else { fails++; printf("FAIL %s (errno %d %s)\n", name, errno, strerror(errno)); } } while (0)
+
+static int xfer(unsigned long cmd, void *buf, uint32_t n, uint64_t dev)
+{
+	struct rpp_dma_xfer x = { .size = n, .host_addr = (uintptr_t)buf, .dev_addr = dev };
+
+	return ioctl(fd, cmd, &x);
+}
+
+static uint64_t hw(int sub)
+{
+	struct rpp_hw_params p = { .subcmd = sub };
+
+	return ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p) ? ~0ull : p.data.raw[0];
+}
+
+static int setp(uint64_t sel, uint32_t a)
+{
+	struct rpp_set_param p = { .selector = sel, .arg = { a } };
+
+	return ioctl(fd, RPP_IOCTL_SET_PARAM, &p);
+}
+
+static long long vmstat(const char *key)
+{
+	char k[64];
+	long long v, r = -1;
+	FILE *f = fopen("/proc/vmstat", "r");
+
+	while (f && fscanf(f, "%63s %lld", k, &v) == 2)
+		if (!strcmp(k, key))
+			r = v;
+	if (f)
+		fclose(f);
+	return r;
+}
+
+int main(int argc, char **argv)
+{
+	const char *path = argc > 1 ? argv[1] : "/dev/rpp0";
+	int mbox = getenv("RPP_MBOX") != NULL;	/* driver loaded with mpu_cmds=3 */
+
+	fd = open(path, O_RDWR);
+	if (fd < 0) { perror(path); return 2; }
+
+	/* ---- 0x90f / 0x910 zero-copy DMA ---- */
+	{
+		long pg = sysconf(_SC_PAGESIZE);
+		size_t big = 4u << 20;
+		uint8_t *a = aligned_alloc(pg, big), *b = aligned_alloc(pg, big);
+
+		for (size_t i = 0; i < big; i++) a[i] = (uint8_t)(i * 2654435761u >> 13);
+		CASE("zc: 4 MB page-aligned round-trip",
+		     !xfer(RPP_IOCTL_DMA_WRITE_ZC, a, big, 0x100000) &&
+		     !(memset(b, 0, big), xfer(RPP_IOCTL_DMA_READ_ZC, b, big, 0x100000)) &&
+		     !memcmp(a, b, big));
+		CASE("zc: 1 byte at odd host offset",
+		     !xfer(RPP_IOCTL_DMA_WRITE_ZC, a + pg - 1, 1, 0x7) &&
+		     !(b[0] = 0, xfer(RPP_IOCTL_DMA_READ_ZC, b + 3, 1, 0x7)) && b[3] == a[pg - 1]);
+		/* page-boundary straddle, read back with the bounce path (0x918) */
+		CASE("zc write / bounce read agree across page boundary",
+		     !xfer(RPP_IOCTL_DMA_WRITE_ZC, a + pg - 100, 200, 0x3000) &&
+		     !(memset(b, 0, 200), xfer(RPP_IOCTL_DMA_READ, b, 200, 0x3000)) &&
+		     !memcmp(a + pg - 100, b, 200));
+		CASE("bounce write / zc read agree",
+		     !xfer(RPP_IOCTL_DMA_WRITE, a + 5, 9000, 0x9000) &&
+		     !(memset(b, 0, 9000), xfer(RPP_IOCTL_DMA_READ_ZC, b + 1, 9000, 0x9000)) &&
+		     !memcmp(a + 5, b + 1, 9000));
+		CASE("zc: size 0 -> EINVAL", xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 0, 0) && errno == EINVAL);
+		CASE("zc: size > 64 MB -> EINVAL",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 0x4000001, 0) && errno == EINVAL);
+		CASE("zc: dev_addr past 512 MB -> EINVAL",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 16, 0x20000000) && errno == EINVAL);
+		CASE("zc: dev window overflow -> EINVAL",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 32, 0x20000000 - 16) && errno == EINVAL);
+		CASE("zc: NULL host buffer -> EFAULT",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, NULL, 64, 0) && errno == EFAULT);
+		CASE("zc: kernel address -> EFAULT",
+		     xfer(RPP_IOCTL_DMA_READ_ZC, (void *)0xffff888000000000ull, 64, 0) && errno == EFAULT);
+		{
+			uint8_t *ro = mmap(NULL, pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			CASE("zc read into read-only page -> EFAULT",
+			     xfer(RPP_IOCTL_DMA_READ_ZC, ro, 64, 0) && errno == EFAULT);
+			CASE("zc write from read-only page works",
+			     !xfer(RPP_IOCTL_DMA_WRITE_ZC, ro, 64, 0));
+			munmap(ro, pg);
+		}
+		free(a);
+		free(b);
+	}
+
+	/* ---- zero-copy must unpin every page, including on error paths ---- */
+	{
+		long pg = sysconf(_SC_PAGESIZE);
+		uint8_t *c = aligned_alloc(pg, 64 * pg);
+		long long a0 = vmstat("nr_foll_pin_acquired"), r0 = vmstat("nr_foll_pin_released");
+		int i;
+
+		memset(c, 7, 64 * pg);
+		for (i = 0; i < 200; i++) {
+			xfer(RPP_IOCTL_DMA_WRITE_ZC, c, 64 * pg, 0);
+			xfer(RPP_IOCTL_DMA_READ_ZC, c + 1, 64 * pg - 2, 0);
+			xfer(RPP_IOCTL_DMA_WRITE_ZC, c, 16, 0x10000000ull * 3);	/* rejected */
+		}
+		long long da = vmstat("nr_foll_pin_acquired") - a0;
+		long long dr = vmstat("nr_foll_pin_released") - r0;
+		printf("info pins: acquired %lld released %lld\n", da, dr);
+		CASE("zc: every pinned page released (no pin leak)", a0 >= 0 && da > 0 && da == dr);
+		free(c);
+	}
+
+	/* ---- 0x90a / 0x90b events ---- */
+	{
+		int e1 = eventfd(0, EFD_NONBLOCK), e2 = eventfd(0, EFD_NONBLOCK);
+		struct rpp_event_reg r = { .eventfd = e1, .index = 0 };
+		eventfd_t v = 0;
+		uint8_t buf[64] = { 1 };
+
+		CASE("event: index 16 -> EOVERFLOW",
+		     (r.index = 16, ioctl(fd, RPP_IOCTL_REG_EVENT, &r)) && errno == EOVERFLOW);
+		CASE("event: non-eventfd fd -> EINVAL",
+		     (r.index = 0, r.eventfd = fd, ioctl(fd, RPP_IOCTL_REG_EVENT, &r)) && errno == EINVAL);
+		CASE("event: bad fd -> EBADF",
+		     (r.eventfd = 9999, ioctl(fd, RPP_IOCTL_REG_EVENT, &r)) && errno == EBADF);
+		r.eventfd = e1;
+		CASE("event: register index 0", !ioctl(fd, RPP_IOCTL_REG_EVENT, &r));
+		r.eventfd = e2;
+		CASE("event: re-register index 0 replaces fd", !ioctl(fd, RPP_IOCTL_REG_EVENT, &r));
+		xfer(RPP_IOCTL_DMA_WRITE, buf, sizeof(buf), 0);
+		CASE("event: only the replacing fd fires",
+		     eventfd_read(e1, &v) && errno == EAGAIN && !eventfd_read(e2, &v) && v == 1);
+		CASE("event: failed DMA does not fire",
+		     (xfer(RPP_IOCTL_DMA_WRITE, buf, 0, 0), eventfd_read(e2, &v)) && errno == EAGAIN);
+		{
+			int fd2 = open(path, O_RDWR), e3 = eventfd(0, EFD_NONBLOCK);
+			struct rpp_event_reg r3 = { .eventfd = e3, .index = 0 };
+
+			ioctl(fd2, RPP_IOCTL_REG_EVENT, &r3);
+			xfer(RPP_IOCTL_DMA_WRITE, buf, sizeof(buf), 0);
+			CASE("event: two open files both notified",
+			     !eventfd_read(e2, &v) && !eventfd_read(e3, &v));
+			close(fd2);	/* release must drop its registration */
+			xfer(RPP_IOCTL_DMA_WRITE, buf, sizeof(buf), 0);
+			CASE("event: closed file no longer notified, other still is",
+			     (eventfd_read(e3, &v), errno == EAGAIN) && !eventfd_read(e2, &v));
+			close(e3);
+		}
+		CASE("event: unregister", !ioctl(fd, RPP_IOCTL_UNREG_EVENT, &r));
+		CASE("event: unregister again -> ENOENT",
+		     ioctl(fd, RPP_IOCTL_UNREG_EVENT, &r) && errno == ENOENT);
+		xfer(RPP_IOCTL_DMA_WRITE, buf, sizeof(buf), 0);
+		CASE("event: unregistered fd not notified", eventfd_read(e2, &v) && errno == EAGAIN);
+		/* register then close the eventfd: driver holds its own ref */
+		r.eventfd = e1;
+		ioctl(fd, RPP_IOCTL_REG_EVENT, &r);
+		close(e1);
+		CASE("event: DMA after user closed eventfd is safe",
+		     !xfer(RPP_IOCTL_DMA_WRITE, buf, sizeof(buf), 0));
+		ioctl(fd, RPP_IOCTL_UNREG_EVENT, &r);
+		close(e2);
+	}
+
+	/* ---- 0x90e message queue ---- */
+	{
+		struct rpp_msg m;
+		int n = 0;
+
+		while (!ioctl(fd, RPP_IOCTL_GET_MSG, &m)) n++;
+		CASE("msg: drained queue returns EAGAIN", errno == EAGAIN);
+		CASE("msg: bad user pointer -> EFAULT or EAGAIN",
+		     ioctl(fd, RPP_IOCTL_GET_MSG, (void *)1) && (errno == EFAULT || errno == EAGAIN));
+		printf("info msg: drained %d\n", n);
+		if (getenv("RPP_EXPECT_MSGS"))
+			CASE("msg: all ISR-queued messages delivered", n == atoi(getenv("RPP_EXPECT_MSGS")));
+	}
+
+	/* ---- 0x902 6/7, 0x914, 0x915/0x916 ---- */
+	if (!mbox) {
+		CASE("mailbox off: power cmd -> EPERM", setp(RPP_PARAM_POWER, 1) && errno == EPERM);
+		CASE("mailbox off: freq cmd -> EPERM", setp(RPP_PARAM_FREQ, 0x1d) && errno == EPERM);
+	} else {
+		uint64_t f0 = hw(7);
+
+		CASE("mailbox: boot defaults power=1 freq=0x1d", hw(6) == 1 && f0 == 0x1d);
+		CASE("mailbox: power 0 acked, hw_param 6 == 0",
+		     !setp(RPP_PARAM_POWER, 0) && hw(6) == 0);
+		CASE("mailbox: power 1 acked, hw_param 6 == 1",
+		     !setp(RPP_PARAM_POWER, 1) && hw(6) == 1);
+		CASE("mailbox: freq 0x29 accepted, hw_param 7 == 0x29",
+		     !setp(RPP_PARAM_FREQ, 0x29) && hw(7) == 0x29);
+		CASE("mailbox: power restored after freq change", hw(6) == 1);
+		/* requested state 0, acquire must wake to 1, release must drop back to 0 */
+		CASE("mailbox: acquire wakes to 1, release returns to requested 0",
+		     !setp(RPP_PARAM_POWER, 0) && hw(6) == 0 &&
+		     !ioctl(fd, RPP_IOCTL_ACQUIRE) && hw(6) == 1 &&
+		     !ioctl(fd, RPP_IOCTL_RELEASE) && hw(6) == 0);
+		setp(RPP_PARAM_POWER, 1);
+		setp(RPP_PARAM_FREQ, f0);
+	}
+
+	CASE("set_param: unknown selector -> EINVAL", setp(0x12345, 0) && errno == EINVAL);
+	CASE("set_param: NOP selector ok", !setp(RPP_PARAM_NOP, 0));
+	CASE("set_param: idle 0/1 ok, 2 -> EINVAL",
+	     !setp(RPP_PARAM_IDLE, 0) && !setp(RPP_PARAM_IDLE, 1) &&
+	     setp(RPP_PARAM_IDLE, 2) && errno == EINVAL);
+	CASE("set_param: power 2 -> EINVAL", setp(RPP_PARAM_POWER, 2) && errno == EINVAL);
+	CASE("set_param: bad user pointer -> EFAULT",
+	     ioctl(fd, RPP_IOCTL_SET_PARAM, (void *)1) && errno == EFAULT);
+	CASE("acquire/release ok", !ioctl(fd, RPP_IOCTL_ACQUIRE) && !ioctl(fd, RPP_IOCTL_RELEASE));
+	CASE("hw_param: unknown subcmd -> EINVAL", hw(99) == ~0ull && errno == EINVAL);
+	/* ---- lifetime ---- */
+	CASE("unknown ioctl -> ENOTTY", ioctl(fd, _IO(RPP_IOCTL_MAGIC, 0x7f)) && errno == ENOTTY);
+
+	printf("SUMMARY %d passed, %d failed\n", passes, fails);
+	close(fd);
+	return fails ? 1 : 0;
+}

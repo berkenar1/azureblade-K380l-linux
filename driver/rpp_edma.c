@@ -161,6 +161,8 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		return -EINVAL;
 	if (len == 0 || len > DW_EDMA_MAX_XFER)
 		return -EINVAL;
+	if (rdev->sim)
+		return rpp_sim_xfer(rdev, engine, sar, dar, len);
 
 	/* FUN_14000f3a0: wait for the channel to leave running/halted (99999 x 10 us) */
 	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),

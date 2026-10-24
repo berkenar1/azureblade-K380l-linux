@@ -163,7 +163,7 @@ static long rpp_ioctl_hw_param(struct rpp_dev *rdev, void __user *uarg)
 	switch (p.subcmd) {
 	case 1:	/* BDF */
 		snprintf(p.data.bdf, sizeof(p.data.bdf), "%s",
-			 pci_name(rdev->pdev));
+			 rdev->pdev ? pci_name(rdev->pdev) : "sim");
 		break;
 	case 2:	/* small-bar flag (FUN_140022d60) */
 		p.data.raw[0] = rdev->small_bar;

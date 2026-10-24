@@ -66,6 +66,8 @@ static const struct { u8 b; u16 mhz; } freq_tab_chip7[16] = {
 /* FUN_14000b7cc / FUN_14000b8d4: 32-bit "device register" address -> BAR */
 static void __iomem *reg_addr(struct rpp_dev *rdev, u32 addr)
 {
+	if (rdev->sim)
+		return NULL;
 	if (!rdev->small_bar)
 		return addr < rdev->bar_len[RPP_BAR_EDMA] ? rdev->bar[RPP_BAR_EDMA] + addr : NULL;
 	if (addr >= RPP_DBI_DEV_ADDR)
@@ -396,7 +398,8 @@ irqreturn_t rpp_msg_irq(int irq, void *data)
 	m.status = rpp_reg_read(rdev, MSG_REG_STATUS);
 	m.payload_off = rpp_reg_read(rdev, MSG_REG_OFF);
 	rpp_reg_write(rdev, MSG_REG_ACK, 1);
-	if (m.payload_off < 0x7ffffdc && m.payload_off + 32 <= rdev->bar_len[RPP_BAR_MEM])
+	if (!rdev->sim && m.payload_off < 0x7ffffdc &&
+	    m.payload_off + 32 <= rdev->bar_len[RPP_BAR_MEM])
 		for (i = 0; i < 8; i++)
 			m.payload[i] = ioread32(rdev->bar[RPP_BAR_MEM] + m.payload_off + i * 4);
 

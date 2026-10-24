@@ -177,6 +177,7 @@ struct rpp_dev {
 	resource_size_t bar_phys[6];
 	resource_size_t bar_len[6];
 	bool small_bar;
+	bool sim;			/* rpp_sim.c software card: no BARs */
 	void __iomem *dbi;	/* DesignWare DBI base (see above) */
 	void __iomem *edma;	/* dbi + RPP_DBI_EDMA */
 
@@ -258,6 +259,11 @@ long rpp_ioctl_release(struct rpp_dev *rdev);
 long rpp_ioctl_acquire(struct rpp_dev *rdev);
 long rpp_ioctl_get_msg(struct rpp_dev *rdev, void __user *uarg);
 long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir);
+
+/* rpp_sim.c */
+int rpp_sim_xfer(struct rpp_dev *rdev, int engine, u64 sar, u64 dar, u32 len);
+int rpp_sim_init(void);
+void rpp_sim_exit(void);
 
 /* rpp_cdev.c */
 int rpp_cdev_register(struct rpp_dev *rdev);

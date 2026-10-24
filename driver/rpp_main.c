@@ -355,7 +355,8 @@ void rpp_dev_free(struct kref *ref)
 
 	if (rdev->id >= 0)
 		ida_free(&rpp_ida, rdev->id);
-	pci_dev_put(rdev->pdev);
+	if (rdev->pdev)
+		pci_dev_put(rdev->pdev);
 	kfree(rdev);
 }
 
@@ -405,7 +406,26 @@ static struct pci_driver rpp_pci_driver = {
 	.remove    = rpp_remove,
 	.driver.pm = pm_sleep_ptr(&rpp_pm_ops),
 };
-module_pci_driver(rpp_pci_driver);
+
+/* sim=1: register a software card instead of binding PCI (rpp_sim.c) */
+static bool sim;
+module_param(sim, bool, 0444);
+MODULE_PARM_DESC(sim, "test only: expose a simulated card, do not touch hardware");
+
+static int __init rpp_init(void)
+{
+	return sim ? rpp_sim_init() : pci_register_driver(&rpp_pci_driver);
+}
+
+static void __exit rpp_exit(void)
+{
+	if (sim)
+		rpp_sim_exit();
+	else
+		pci_unregister_driver(&rpp_pci_driver);
+}
+module_init(rpp_init);
+module_exit(rpp_exit);
 
 MODULE_AUTHOR("AzureBlade Driver Reverse Engineering Project");
 MODULE_DESCRIPTION("AzurEngine AzureBlade K-series NPU (RPP)");

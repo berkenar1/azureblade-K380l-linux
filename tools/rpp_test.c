@@ -23,6 +23,7 @@ int main(int argc, char *argv[])
 	const char *devpath = "/dev/rpp0";
 	int fd;
 	int ret;
+	int overall = 0;
 
 	if (argc > 1)
 		devpath = argv[1];
@@ -130,7 +131,10 @@ int main(int argc, char *argv[])
 	{
 		const uint64_t dev = 0x1000000;
 		const uint32_t sizes[] = { 4, 4096, 1 << 20 };
-		int fail = 0;
+		int fail = 0, have_bar0;
+		struct rpp_hw_params bs = { .subcmd = 4 };
+
+		have_bar0 = !ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &bs) && bs.data.bar_sizes[0];
 
 		for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
 			uint32_t n = sizes[s];
@@ -157,10 +161,13 @@ int main(int argc, char *argv[])
 				printf("[+] DMA round-trip %u B OK\n", n);
 			}
 
-			if (!fail && s == 1) {
+			if (!fail && s == 1 && !have_bar0) {
+				printf("[ ] BAR0 cross-check skipped (no BAR0, simulated card)\n");
+			} else if (!fail && s == 1) {
 				uint8_t *m = mmap(NULL, 1 << 24 | 4096, PROT_READ, MAP_SHARED, fd, 0);
 				if (m == MAP_FAILED) {
 					perror("[-] mmap BAR0 for cross-check");
+					fail = 1;
 				} else {
 					volatile uint8_t *p = m + dev;
 					uint32_t i;
@@ -178,6 +185,7 @@ int main(int argc, char *argv[])
 			free(in);
 		}
 		printf(fail ? "[-] DMA data path FAILED\n" : "[+] DMA data path works\n");
+		overall |= fail;
 	}
 
 	/* 8. power / freq state (hw_param 6/7), set_param, acquire/release.
@@ -221,6 +229,7 @@ power_done:
 		if (!ioctl(fd, RPP_IOCTL_SET_PARAM, &sp) || errno != EINVAL)
 			ok = 0, printf("[-] bad selector not rejected\n");
 		printf(ok ? "[+] MPU power control works\n" : "[-] MPU power control FAILED\n");
+		overall |= !ok;
 	}
 
 	/* 9. events (eventfd) + zero-copy DMA + message queue */
@@ -258,13 +267,16 @@ power_done:
 		if (errno != EAGAIN)
 			ok = 0, printf("[-] GET_MSG: %s\n", strerror(errno));
 		printf("[+] MPU message queue: %d pending\n", msgs);
+		if (getenv("RPP_EXPECT_MSGS") && msgs != atoi(getenv("RPP_EXPECT_MSGS")))
+			ok = 0, printf("[-] expected %s queued messages\n", getenv("RPP_EXPECT_MSGS"));
 		printf(ok ? "[+] events and zero-copy DMA work\n" : "[-] events / zero-copy FAILED\n");
+		overall |= !ok;
 		close(efd);
 		free(buf);
 		free(in);
 	}
 
-	printf("\n[+] Verification completed successfully.\n");
+	printf(overall ? "\n[-] Verification FAILED.\n" : "\n[+] Verification completed successfully.\n");
 	close(fd);
-	return 0;
+	return overall;
 }
