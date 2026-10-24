@@ -16,6 +16,37 @@
 
 static DEFINE_IDA(rpp_ida);
 
+/*
+ * Crash bisection. 0 = map BARs + read-only probe, 1 = + iATU/eDMA init,
+ * 2 = + firmware load (full bring-up). Each stage logs with KERN_EMERG and a
+ * short delay so the line reaches the console before a possible bus hang.
+ */
+static uint stage = 2;
+module_param(stage, uint, 0444);
+MODULE_PARM_DESC(stage, "bring-up depth: 0 map only, 1 +eDMA init, 2 +firmware (default)");
+
+#define rpp_step(rdev, fmt, ...) do {					\
+	dev_emerg((rdev)->dev, "step: " fmt "\n", ##__VA_ARGS__);	\
+	mdelay(50);							\
+} while (0)
+
+/* Read-only sanity check of the DBI window before any write. */
+static int rpp_probe_dbi(struct rpp_dev *rdev)
+{
+	u32 id, ctrl;
+
+	rpp_step(rdev, "reading DBI vendor id");
+	id = rpp_dbi_read(rdev, 0);
+	rpp_step(rdev, "DBI id %#x, reading eDMA CTRL", id);
+	ctrl = ioread32(rdev->edma + DW_EDMA_CTRL);
+	rpp_step(rdev, "eDMA CTRL %#x", ctrl);
+	if (id == 0xffffffff || ctrl == 0xffffffff) {
+		dev_err(rdev->dev, "DBI window not responding, refusing to touch hardware\n");
+		return -ENODEV;
+	}
+	return 0;
+}
+
 /* Read the PCI command register and require MEM|MASTER, not all-ones
  * (FUN_14000499c / FUN_1400050d8: cfg 0x04 "& 6" check). */
 static bool rpp_link_ok(struct rpp_dev *rdev)
@@ -96,12 +127,21 @@ static void rpp_report_link(struct rpp_dev *rdev)
 
 static int rpp_bring_up(struct rpp_dev *rdev)
 {
-	int ret = rpp_hw_init(rdev);
+	int ret = rpp_probe_dbi(rdev);
 
-	if (ret)
+	if (ret || stage < 1)
 		return ret;
 
+	rpp_step(rdev, "iATU + eDMA init");
+	ret = rpp_hw_init(rdev);
+	if (ret)
+		return ret;
+	if (stage < 2)
+		return 0;
+
+	rpp_step(rdev, "firmware load");
 	ret = rpp_load_firmware(rdev);
+	rpp_step(rdev, "firmware load returned %d", ret);
 	if (ret)
 		dev_warn(rdev->dev, "firmware load failed: %d (BAR mmap still available to root)\n", ret);
 	else
@@ -193,9 +233,11 @@ static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (ret)
 		goto err_put;
 
+	rpp_step(rdev, "probe start, stage=%u", stage);
 	ret = rpp_map_bars(rdev);
 	if (ret)
 		goto err_put;
+	rpp_step(rdev, "BARs mapped");
 
 	/* One MSI vector (Windows: MSI, MessageNumberLimit 16, uses one) */
 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
