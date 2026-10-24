@@ -43,11 +43,6 @@ static inline u32 eng_reg(int engine, u32 wr, u32 rd)
 }
 
 /* FUN_140005a98: CONTROL1[6:5]; 1 = running, 2 = halted, 0/3 = idle/stopped */
-static u32 ch_status(struct rpp_dev *rdev, int engine, int ch)
-{
-	return (er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)) >> 5) & 3;
-}
-
 static bool ch_busy(u32 st)
 {
 	return st == DW_EDMA_CS_RUNNING || st == DW_EDMA_CS_HALTED;

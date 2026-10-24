@@ -63,7 +63,7 @@ grep -qE 'Kernel panic|Oops|BUG:|general protection|Call Trace|UBSAN|KASAN|soft 
 grep -q 'module loaded' "$LOG" || bad "module did not load"
 grep -q '\[init\] done' "$LOG" || bad "guest never reached clean shutdown"
 if [ $CARD = 1 ]; then
-	grep -q 'probe complete successfully' "$LOG" || bad "probe did not complete"
+	grep -q '/dev/rpp[0-9]* ready' "$LOG" || bad "probe did not complete"
 	grep -q 'MPU firmware booted\|already loaded' "$LOG" || echo "NOTE: MPU not reported booted (not necessarily a failure)"
 fi
 grep -E 'rpp|\[init\]|eDMA|MPU' "$LOG" | tail -25
