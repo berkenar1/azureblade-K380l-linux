@@ -64,9 +64,9 @@ int main(int argc, char *argv[])
 		struct rpp_hw_params params = { .subcmd = 4 };
 		ret = ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &params);
 		if (ret == 0) {
-			printf("[+] BAR 0 (Memory) size: %llu MB\n", params.data.bar_sizes[0] >> 20);
-			printf("[+] BAR 2 (eDMA)   size: %llu KB\n", params.data.bar_sizes[2] >> 10);
-			printf("[+] BAR 4 (Ctrl)   size: %llu KB\n", params.data.bar_sizes[4] >> 10);
+			printf("[+] BAR 0 (Memory) size: %llu MiB\n", params.data.bar_sizes[0] >> 20);
+			printf("[+] BAR 2 (eDMA)   size: %llu KiB\n", params.data.bar_sizes[2] >> 10);
+			printf("[+] BAR 4 (Ctrl)   size: %llu KiB\n", params.data.bar_sizes[4] >> 10);
 		} else {
 			perror("ioctl GET_HW_PARAM BAR sizes");
 		}
@@ -105,7 +105,7 @@ int main(int argc, char *argv[])
 		struct rpp_bar_map map = { .bar_index = 0 };
 		ret = ioctl(fd, RPP_IOCTL_MAP_BAR, &map);
 		if (ret == 0) {
-			printf("[+] BAR 0 Physical Address: 0x%llx (Length: %u MB)\n",
+			printf("[+] BAR 0 Physical Address: 0x%llx (Length: %u MiB)\n",
 			       map.phys_addr, map.length >> 20);
 
 			/* mmap first 4KB to verify user access */
@@ -126,7 +126,7 @@ int main(int argc, char *argv[])
 	/*
 	 * 7. eDMA data path: host -> device DDR -> host, plus a cross-check of the
 	 * same bytes through the BAR0 mmap (BAR0 = device address 0 via iATU).
-	 * Uses DDR at 16 MB, well away from the MPU address space (0x10_1000_0000+).
+	 * Uses DDR at 0x1000000 (16 MiB), well away from the MPU address space (0x10_1000_0000+).
 	 */
 	{
 		const uint64_t dev = 0x1000000;

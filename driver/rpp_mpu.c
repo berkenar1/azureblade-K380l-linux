@@ -495,7 +495,8 @@ long rpp_ioctl_get_msg(struct rpp_dev *rdev, void __user *uarg)
 /*
  * 0x90f / 0x910: DMA straight to/from the caller's pages (Windows locks an
  * MDL and programs one eDMA block per scatter-gather element). The user
- * buffer is host_addr + host_offset, size bytes; dev_addr < 512 MB.
+ * buffer is host_addr + host_offset, size bytes; the device range must end at
+ * or below RPP_DMA_DEV_LIMIT (0x20000000).
  */
 long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir)
 {

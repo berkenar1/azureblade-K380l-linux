@@ -22,7 +22,7 @@ typedef uint64_t u64;
 
 #define RPP_BLOB_MAGIC		0x0000CACC	/* "signed" blob (element chain) */
 #define RPP_BLOB_HDR_SIZE	0x40
-#define RPP_BLOB_MAX_FW		0x10000		/* hdr[0x10] / raw size must be <= 64 KB ("exceeds ICCM") */
+#define RPP_BLOB_MAX_FW		0x10000		/* hdr[0x10] / raw size must be <= 64 KiB ("exceeds ICCM") */
 #define RPP_BLOB_MAX_RAW_CFG_V3	0x100		/* raw config v3 truncated to 0x100 */
 #define RPP_BLOB_MAX_ELEMS	100		/* Windows loop bound */
 #define RPP_CHIP_ANY		0xFFFF		/* config element that matches any chip */

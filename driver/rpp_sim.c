@@ -4,7 +4,7 @@
  * layer without hardware. Only the lowest layer is replaced:
  *
  *   rpp_edma_xfer()  -> memcpy between host DMA memory and simulated device
- *                       memory (64 MB at dev 0, 1 MB MPU window at
+ *                       memory (64 MiB at dev 0, 1 MiB MPU window at
  *                       0x1010000000), after the real argument checks
  *   MPU mailbox      -> a write of {magic, arg, 0x89abcdef} to cmd_base+0x90
  *                       is acknowledged the way the firmware does (+0x34 /
@@ -20,8 +20,8 @@
 #include <linux/vmalloc.h>
 #include <linux/io.h>
 
-#define SIM_DDR_SIZE	(64u << 20)
-#define SIM_MPU_SIZE	(1u << 20)
+#define SIM_DDR_SIZE	SZ_64M	/* 0x04000000 */
+#define SIM_MPU_SIZE	SZ_1M	/* 0x00100000 */
 
 static struct faux_device *sim_fdev;
 static struct rpp_dev *sim_rdev;

@@ -235,14 +235,14 @@ Each descriptor element in the Synopsys DW eDMA engine is 24 bytes (function `FU
   - Bit 0: Cycle bit (`CB`)
   - Bit 2: Link bit (1 = Link element pointing to next descriptor page, 0 = data transfer)
   - Bits 3..4: Interrupt Enable (`LIE` / `RIE` / Transfer Complete interrupt)
-- `+0x04`: **Transfer Size** (`uint32` bytes, max 64 MB)
+- `+0x04`: **Transfer Size** (`uint32` bytes, max `0x04000000` = 64 MiB)
 - `+0x08`: **Source Address Low** (`uint32`, SAR low)
 - `+0x0C`: **Source Address High** (`uint32`, SAR high)
 - `+0x10`: **Destination Address Low** (`uint32`, DAR low)
 - `+0x14`: **Destination Address High** (`uint32`, DAR high)
 
 ### 10.2 Channel Register Map (BAR 2)
-Base window: BAR 2 (2 MB window).
+Base window: BAR 2 (`0x200000` = 2 MiB window).
 - Channel spacing: `0x200` bytes per channel.
 - Write channels: `0x200 + n * 0x200`
 - Read channels: `0x300 + n * 0x200`
@@ -345,7 +345,7 @@ Ghidra output.
   (`0x200+ch*0x200` wr / `0x300+ch*0x200` rd), done = bits[6:5] (`>>5 & 3`).
 - **Per-channel sw context**: `0x68` B each, at HAL ctx `+0x108` (wr) / `+0x448`
   (rd, i.e. `+0x108+0x340`); state field `+0x38`, value `4` = queued/idle.
-- **Size cap**: `size-1 <= 0x3FFFFFF` → max `0x4000000` (64 MB).
+- **Size cap**: `size-1 <= 0x3FFFFFF` → max `0x04000000` (64 MiB).
 - **Direction↔engine** (`FUN_14000a348`→`FUN_140008cdc`→`FUN_140007108`/`70cc`):
   `dir=0` (read-from-device) uses DW **write** engine (sel 0, local→host);
   `dir=1` (write-to-device) uses DW **read** engine (sel 1, host→local), with
@@ -354,7 +354,7 @@ Ghidra output.
   string `0x140015160`); the Linux driver does not enforce it (blobs trusted).
 - **BAR assignment** (`FUN_140022d60`): memory windows are taken in PnP
   **enumeration order** into slots 0,1,2 (not by fixed BAR#); Small-Bar flag is
-  set when **slot-1 length == 0x200000 (2 MB)**. Slot 1 = the eDMA window =
+  set when **slot-1 length == 0x200000 (2 MiB)**. Slot 1 = the eDMA window =
   Linux `BAR2`. Consistent with the driver, but the slot→PCIe-BAR# mapping is
   only final once `lspci` confirms the silicon's BAR layout.
 
@@ -395,7 +395,7 @@ assumptions that decompilation **cannot** settle — each needs the VM-passthrou
 bring-up (or `lspci`) to confirm. Listed so a bring-up failure maps to one line.
 
 - **H1 — BAR index mapping.** The probe assigns memory windows by enumeration
-  order (slots 0,1,2) and the eDMA window is slot 1 @ 2 MB. We assume the
+  order (slots 0,1,2) and the eDMA window is slot 1 @ 2 MiB. We assume the
   silicon exposes exactly three 64-bit memory BARs as BAR0(mem) / BAR2(eDMA) /
   BAR4(ctrl), so Linux `BAR2` == slot 1 == eDMA. *Test:* `lspci -vv` BAR sizes.
 - **H2 — genuine DW eDMA.** Register offsets match the Synopsys DW eDMA
@@ -409,8 +409,8 @@ bring-up (or `lspci`) to confirm. Listed so a bring-up failure maps to one line.
 - **H4 — host address is the DMA bus address.** The host side of SAR/DAR takes a
   `dma_addr_t` with no extra outbound PCIe translation. Standard for endpoint
   eDMA, unverified here.
-- **H5 — single block covers the firmware image.** The 65 KB firmware streams in
-  one single-block transfer (≤ 64 MB cap). Matches the one-shot Windows call;
+- **H5 — single block covers the firmware image.** The 65080-byte (`0xFE38`) firmware streams in
+  one single-block transfer (≤ `0x04000000` = 64 MiB cap). Matches the one-shot Windows call;
   assumes the engine does one contiguous block that large.
 - **H6 — handshake is complete.** `0xBEEF`→poll→`0xABCD` plus the config write to
   `0x101004fd00` and status read at `0x101004fe00` are the whole boot protocol;
@@ -437,7 +437,7 @@ Region 0: Memory at 6208000000 (64-bit, prefetchable)     [size=128M]  -> BAR0 S
 Region 2: Memory at   84800000 (64-bit, non-prefetchable) [size=2M]    -> BAR2 eDMA
 Region 4: Memory at   84400000 (64-bit, non-prefetchable) [size=4M]    -> BAR4 MPU/ctrl
 ```
-Matches the driver's `RPP_BAR_MEM=0 / EDMA=2 / CTRL=4` exactly. BAR2 is 2 MB, so
+Matches the driver's `RPP_BAR_MEM=0 / EDMA=2 / CTRL=4` exactly. BAR2 is 2 MiB, so
 the Small-Bar flag (eDMA window == `0x200000`) reads **1** on this board — the
 hardcoded `0` the driver shipped with was wrong; the Phase-1 fix is correct.
 All three BARs are 64-bit (each consumes two config slots), which is why Linux
@@ -490,9 +490,9 @@ user data buffer as the **output** MDL. Fields actually read:
 
 | Offset | Field | Check |
 |---|---|---|
-| `+0x04` | transfer size | ≤ `0x4000000` (64 MB) |
+| `+0x04` | transfer size | ≤ `0x04000000` (64 MiB) |
 | `+0x08` | host offset | used only in one "mode" |
-| `+0x18` | device address | ≤ `0x20000000` (512 MB) |
+| `+0x18` | device address | Windows rejects start > `0x20000000` (end not checked; Linux requires end ≤ `0x20000000`). Address threshold, not a proven region size. |
 | `+0x20` | **user buffer pointer** | (not `+0x10` — see §10.4) |
 | `+0x38` | mode | must be `2` or `3` |
 
@@ -520,7 +520,7 @@ Key points for the Linux port:
   Linux driver can start with a single context per direction and add the second
   only if throughput needs it.
 - Every transfer is still bounded by the §11 single-block eDMA primitive
-  (≤ 64 MB, SAR/DAR direct, doorbell), so no linked-list is needed for this path.
+  (≤ 64 MiB, SAR/DAR direct, doorbell), so no linked-list is needed for this path.
 
 ## 15. eDMA register base + interrupt facts (RppInitializeDMA, FUN_140023508)
 
@@ -535,8 +535,8 @@ normal-bar:                                              slot1_VA(BAR2)         
 
 The device's eDMA block sits at device-physical `0x7380000`; a normal-bar board
 exposes that whole aperture through a large BAR2, while a small-bar board maps a
-4 MB window (BAR4) covering `0x7000000..0x7400000`, so the block appears at
-`BAR4 + 0x380000`. **This card is small-bar** (BAR2 = 2 MB, §13.1), so eDMA regs
+4 MiB window (BAR4) covering `0x7000000..0x7400000`, so the block appears at
+`BAR4 + 0x380000`. **This card is small-bar** (BAR2 = 2 MiB, §13.1), so eDMA regs
 are at **BAR4 + 0x380000**.
 
 Driver impact (fixed): `rpp_edma.c` used `rdev->bar2 + off`, which on this
@@ -554,8 +554,8 @@ Other facts from this function:
   (read engine) / `+0xd58` (write engine) with values `0x80/0xfe000000` …
   `0x1000/0xfff00000` for 1..32 messages. This is the IMWR→MSI target setup a
   full Phase 4 needs.
-- **DMA bookkeeping**: max single transfer = min(BAR0 len, `0x4000000`) = 64 MB;
-  a 0x10000-byte scratch window at BAR0 `+0x10000` (devext `+0x8f8`).
+- **DMA bookkeeping**: max single transfer = min(BAR0 len, `0x04000000`) = 64 MiB;
+  a 0x10000-byte (64 KiB) scratch window at BAR0 `+0x10000` (devext `+0x8f8`).
 
 **Phase 4 status:** ack offsets (`+0x58`/`+0xac`/`0xf000f`) and status offsets
 (`+0x4C`/`+0xA0`) are now verified, so an IRQ handler can be written safely. The
@@ -566,7 +566,7 @@ MSI message address.
 ## Verified on hardware (2026-10-24, VM passthrough, vm/test.sh --card)
 - Full bring-up: DBI id 0xc11f2e, eDMA 4 wr / 4 rd, bootloader 0xFEEB -> MPU ready 0xABCD in 60 ms (H6 holds).
 - Reload path: status 0xABCD -> "already loaded", config record read back (version 4).
-- eDMA host<->device round-trip at dev 0x1000000: 4 B, 4 KB, 1 MB byte-exact (H3, H4, H5 hold).
+- eDMA host<->device round-trip at dev 0x1000000: 4 B, 4 KiB, 1 MiB byte-exact (H3, H4, H5 hold).
 - BAR0 mmap at offset X reads the same bytes eDMA wrote to device address X: iATU inbound 0 maps BAR0 -> dev addr 0.
 
 ## Linux ioctl port status (2026-10-24)
@@ -575,7 +575,7 @@ All 14 Windows ioctls have a Linux counterpart (driver/rpp_uapi.h). Hardware sta
 | Win code | Linux | Verified on card |
 |---|---|---|
 | 0x900 PING, 0x901/0x903 BAR map, 0x902 hw_param 1/2/4/5/8 | same | yes |
-| 0x917/0x918 bounce DMA | DMA_WRITE/READ | yes (4 B..1 MB, byte exact) |
+| 0x917/0x918 bounce DMA | DMA_WRITE/READ | yes (4 B..1 MiB, byte exact) |
 | 0x902 hw_param 6/7 | power / freq state | no |
 | 0x90a/0x90b user events | eventfd, index 0 = DMA done, 1 = MPU msg | no |
 | 0x90e MPU message | GET_MSG, filled by MSI vector 1 ISR | no (needs msi_vecs=16) |

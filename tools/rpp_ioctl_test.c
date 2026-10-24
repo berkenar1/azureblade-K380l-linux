@@ -71,7 +71,7 @@ int main(int argc, char **argv)
 		uint8_t *a = aligned_alloc(pg, big), *b = aligned_alloc(pg, big);
 
 		for (size_t i = 0; i < big; i++) a[i] = (uint8_t)(i * 2654435761u >> 13);
-		CASE("zc: 4 MB page-aligned round-trip",
+		CASE("zc: 4 MiB page-aligned round-trip",
 		     !xfer(RPP_IOCTL_DMA_WRITE_ZC, a, big, 0x100000) &&
 		     !(memset(b, 0, big), xfer(RPP_IOCTL_DMA_READ_ZC, b, big, 0x100000)) &&
 		     !memcmp(a, b, big));
@@ -88,9 +88,9 @@ int main(int argc, char **argv)
 		     !(memset(b, 0, 9000), xfer(RPP_IOCTL_DMA_READ_ZC, b + 1, 9000, 0x9000)) &&
 		     !memcmp(a + 5, b + 1, 9000));
 		CASE("zc: size 0 -> EINVAL", xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 0, 0) && errno == EINVAL);
-		CASE("zc: size > 64 MB -> EINVAL",
+		CASE("zc: size > 64 MiB (0x04000000) -> EINVAL",
 		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 0x4000001, 0) && errno == EINVAL);
-		CASE("zc: dev_addr past 512 MB -> EINVAL",
+		CASE("zc: dev_addr at 0x20000000 threshold -> EINVAL",
 		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 16, 0x20000000) && errno == EINVAL);
 		CASE("zc: dev window overflow -> EINVAL",
 		     xfer(RPP_IOCTL_DMA_WRITE_ZC, a, 32, 0x20000000 - 16) && errno == EINVAL);

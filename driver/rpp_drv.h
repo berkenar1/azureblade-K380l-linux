@@ -11,6 +11,7 @@
 #define _RPP_DRV_H_
 
 #include <linux/types.h>
+#include <linux/sizes.h>
 #include <linux/pci.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
@@ -36,12 +37,12 @@
 /*
  * ---- BARs. Windows stores memory resources in enumeration order into slots
  * 0/1/2 (FUN_140022d60). All three are 64-bit, so Linux BAR 0/2/4 == slot 0/1/2.
- * slot-1 length == 2 MB selects the "small bar" layout (devext+0x98).
+ * slot-1 length == 2 MiB selects the "small bar" layout (devext+0x98).
  */
-#define RPP_BAR_MEM		0	/* slot 0: 128 MB pref, device memory @ dev addr 0 */
-#define RPP_BAR_EDMA		2	/* slot 1: 2 MB (small) or >=128 MB (normal) */
-#define RPP_BAR_CTRL		4	/* slot 2: 4 MB, DBI window (small bar) */
-#define RPP_SMALL_BAR_LEN	0x200000
+#define RPP_BAR_MEM		0	/* slot 0: 128 MiB pref, device memory @ dev addr 0 */
+#define RPP_BAR_EDMA		2	/* slot 1: 2 MiB (small) or >=128 MiB (normal) */
+#define RPP_BAR_CTRL		4	/* slot 2: 4 MiB, DBI window (small bar) */
+#define RPP_SMALL_BAR_LEN	SZ_2M	/* 0x200000; layout identification only */
 
 /*
  * ---- DesignWare PCIe controller (DBI) space. Device address 0x7000000.
@@ -122,7 +123,7 @@
 #define DW_EDMA_CTRL1_LL		0x04000300 /* FUN_140005dec(mode 1), LL path */
 #define DW_EDMA_CS_RUNNING		1
 #define DW_EDMA_CS_HALTED		2
-#define DW_EDMA_MAX_XFER		0x4000000	/* FUN_140008200: size-1 <= 0x3FFFFFF */
+#define DW_EDMA_MAX_XFER		SZ_64M	/* 0x04000000 B = 64 MiB; FUN_140008200: size-1 <= 0x3FFFFFF */
 #define DW_EDMA_MAX_CH			8
 
 /* engine selector (Windows "dirc"): engines are named from the device side */
@@ -149,8 +150,13 @@
 #define RPP_FW_STATUS_READY	0xABCD
 #define RPP_FW_TRIGGER_BOOT	0xBEEF
 
-/* Device-side window the bulk DMA ioctls may touch (FUN_14001ffac/20898) */
-#define RPP_DMA_DEV_LIMIT	0x20000000ULL
+/*
+ * Device-address threshold for the bulk DMA ioctls (FUN_14001ffac/20898).
+ * Windows only rejects a start address > 0x20000000 and does not check the
+ * end. This driver is stricter: [dev_addr, dev_addr + size) must lie below it.
+ * Not established as the size of a real device memory region.
+ */
+#define RPP_DMA_DEV_LIMIT	((u64)SZ_512M)	/* 0x20000000 */
 
 /* ---- devext+0xf78 flags */
 #define RPP_READY_LINK		BIT(0)	/* PCIe link/command register sane */
@@ -212,7 +218,7 @@ struct rpp_dev {
 	int irq_msg, irq_note;
 	unsigned long note_count;	/* devext+0x1088 */
 
-	/* MPU message queue (devext+0xf98, 0x10000 B ring of 0x40 B records) */
+	/* MPU message queue (devext+0xf98, 0x10000 B = 64 KiB ring of 0x40 B records) */
 	spinlock_t msg_lock;
 	DECLARE_KFIFO(msgs, struct rpp_msg, 1024);
 
