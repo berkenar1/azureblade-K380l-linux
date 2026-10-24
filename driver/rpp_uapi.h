@@ -50,9 +50,9 @@ struct rpp_dma_xfer {
 	__u32 reserved2;
 	__u32 mem_size;
 	__u64 reserved3;
-	__u8  mode;
+	__u8  mode;		/* Windows: +0x38 must be 2 or 3; unused on Linux */
 	__u8  channel;
-	__u8  pad[6];
+	__u8  pad[14];
 };
 
 /*
@@ -103,6 +103,21 @@ struct rpp_set_param {
 #define RPP_IOCTL_SET_PARAM	_IOW(RPP_IOCTL_MAGIC, 0x14, struct rpp_set_param)
 #define RPP_IOCTL_RELEASE	_IO(RPP_IOCTL_MAGIC, 0x15)
 #define RPP_IOCTL_ACQUIRE	_IO(RPP_IOCTL_MAGIC, 0x16)
+
+/* Buffer sizes are the Windows minimums (HARDWARE_INTERFACE.md §7) */
+#ifdef __KERNEL__
+#include <linux/build_bug.h>
+#define RPP_ABI_ASSERT(t, n) static_assert(sizeof(struct t) == (n), #t)
+#else
+#include <assert.h>
+#define RPP_ABI_ASSERT(t, n) static_assert(sizeof(struct t) == (n), #t)
+#endif
+RPP_ABI_ASSERT(rpp_bar_map, 0x28);
+RPP_ABI_ASSERT(rpp_hw_params, 0x88);
+RPP_ABI_ASSERT(rpp_dma_xfer, 0x40);
+RPP_ABI_ASSERT(rpp_msg, 0x40);
+RPP_ABI_ASSERT(rpp_set_param, 0x88);
+RPP_ABI_ASSERT(rpp_event_reg, 0x10);
 #define RPP_IOCTL_MAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x01, struct rpp_bar_map)
 #define RPP_IOCTL_GET_HW_PARAM	_IOWR(RPP_IOCTL_MAGIC, 0x02, struct rpp_hw_params)
 #define RPP_IOCTL_UNMAP_BAR	_IOWR(RPP_IOCTL_MAGIC, 0x03, struct rpp_bar_map)
