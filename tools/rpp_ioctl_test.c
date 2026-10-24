@@ -334,9 +334,8 @@ int main(int argc, char **argv)
 
 	CASE("set_param: unknown selector -> EINVAL", setp(0x12345, 0) && errno == EINVAL);
 	CASE("set_param: NOP selector ok", !setp(RPP_PARAM_NOP, 0));
-	CASE("set_param: idle 0/1 ok, 2 -> EINVAL",
-	     !setp(RPP_PARAM_IDLE, 0) && !setp(RPP_PARAM_IDLE, 1) &&
-	     setp(RPP_PARAM_IDLE, 2) && errno == EINVAL);
+	CASE("set_param: idle accepts any arg (Windows FUN_14000f7d0, idle flag clear)",
+	     !setp(RPP_PARAM_IDLE, 0) && !setp(RPP_PARAM_IDLE, 1) && !setp(RPP_PARAM_IDLE, 2));
 	CASE("set_param: power 2 -> EINVAL", setp(RPP_PARAM_POWER, 2) && errno == EINVAL);
 	CASE("set_param: bad user pointer -> EFAULT",
 	     ioctl(fd, RPP_IOCTL_SET_PARAM, (void *)1) && errno == EFAULT);

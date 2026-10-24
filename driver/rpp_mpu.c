@@ -452,10 +452,10 @@ long rpp_ioctl_set_param(struct rpp_dev *rdev, void __user *uarg)
 		return ret;
 	case RPP_PARAM_IDLE:
 		/*
-		 * Windows toggles WDF S0-idle when its idle flag (devext+0xf68)
-		 * is set; it is clear on this device so the call is a no-op.
+		 * FUN_14000f7d0 returns success for any argument when the idle
+		 * flag (devext+0xf68) is clear, which it is on this device.
 		 */
-		return p.arg[0] > 1 ? -EINVAL : 0;
+		return 0;
 	case RPP_PARAM_NOP:
 		return 0;
 	default:

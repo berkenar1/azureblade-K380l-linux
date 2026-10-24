@@ -176,7 +176,7 @@ Sizes are the validated min input/output buffer lengths.
 | `0x226400` | 0x900 | — | (none) | no-op / open handshake (returns success) |
 | `0x226404` | 0x901 | in≥0x28, out≥0x28 | `FUN_14001f058` | op taking 0x28 struct, returns 0x28 |
 | `0x226408` | 0x902 | in≥0x88, out≥0x88 | `FUN_14001f914` | op taking 0x88 struct (large param block) |
-| `0x22640c` | 0x903 | in≥0x28, out≥0x28 | `FUN_14001f440` | PCI BAR read/write (`RppReadWritePciBar`) |
+| `0x22640c` | 0x903 | in≥0x28, out≥0x28 | `FUN_14001f440` | **unmap** a 0x901 BAR mapping only (`MmUnmapLockedPages` + `IoFreeMdl` on `+0x18`/`+0x20`); no register read/write |
 | `0x226438` | 0x90e | out≥0x40 | `FUN_14001fbe0` | query → fills 0x40 struct (info/caps) |
 | `0x22e428` | 0x90a | in≥0x10 | `FUN_140004018` | set param / power state (0x10 struct) |
 | `0x22e42c` | 0x90b | in≥0x10 | `FUN_1400043ac` | set param / worker mode (0x10 struct) |
@@ -488,13 +488,26 @@ are the host⇄device bulk data path an application uses to feed/collect NPU dat
 Both take the 0x40 `rpp_dma_xfer` descriptor as the IRP **input** buffer and the
 user data buffer as the **output** MDL. Fields actually read:
 
-| Offset | Field | Check |
+Field names come from the driver's own debug string
+`"mode size host_offset host_addr dev_offset dev_addr chan mem_size"` and the
+loads in `FUN_140021938` / `FUN_140021188` (0x90f/0x910). The same 0x40 layout
+is used by all four DMA ioctls:
+
+| Offset | Field | Use |
 |---|---|---|
-| `+0x04` | transfer size | ≤ `0x04000000` (64 MiB) |
-| `+0x08` | host offset | used only in one "mode" |
-| `+0x18` | device address | Windows rejects start > `0x20000000` (end not checked; Linux requires end ≤ `0x20000000`). Address threshold, not a proven region size. |
-| `+0x20` | **user buffer pointer** | (not `+0x10` — see §10.4) |
-| `+0x38` | mode | must be `2` or `3` |
+| `+0x00` | mode (u8) | logged only |
+| `+0x04` | size (u32) | ≤ `0x04000000` (64 MiB) |
+| `+0x08` | host_offset (u32) | start of data inside the user buffer |
+| `+0x10` | host_addr (u64) | user buffer base (MDL base for 0x90f/0x910) |
+| `+0x18` | mem_size (u64) | ≤ `0x20000000`; MDL length (0x90f/0x910). There is **no** device-address limit. |
+| `+0x20` | (driver-internal) | Windows stores its MDL pointer here |
+| `+0x28` | dev_offset (u32) | 0x90f/0x910: added to dev_addr. 0x917/0x918: ignored |
+| `+0x30` | dev_addr (u64) | device-side address |
+| `+0x38` | chan (u8) | 0x917/0x918: must be `2` or `3` (selects a lock/context pair) |
+
+The earlier version of this table (dev_addr at `+0x18`, limit 0x20000000) was
+wrong; corrected 2026-10-24 from disassembly at `0x140021bcd` and string
+`0x140024c90`. For 0x917/0x918 the user buffer is the request's output MDL.
 
 Per-call flow (WDF, maps cleanly to Linux):
 1. Validate size / dev_addr / mode as above.
@@ -574,7 +587,7 @@ All 14 Windows ioctls have a Linux counterpart (driver/rpp_uapi.h). Hardware sta
 
 | Win code | Linux | Verified on card |
 |---|---|---|
-| 0x900 PING, 0x901/0x903 BAR map, 0x902 hw_param 1/2/4/5/8 | same | yes |
+| 0x900 PING, 0x901 BAR map / 0x903 unmap, 0x902 hw_param 1/2/4/5/8 | same | yes |
 | 0x917/0x918 bounce DMA | DMA_WRITE/READ | yes (4 B..1 MiB, byte exact) |
 | 0x902 hw_param 6/7 | power / freq state | no |
 | 0x90a/0x90b user events | eventfd, index 0 = DMA done, 1 = MPU msg | no |
