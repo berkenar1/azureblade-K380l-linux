@@ -62,6 +62,7 @@ bad() { echo "FAIL: $1"; FAIL=1; }
 grep -qE 'Kernel panic|Oops|BUG:|general protection|Call Trace|UBSAN|KASAN|soft lockup|hung task|DMAR.*fault|DMA.*fault' "$LOG" && bad "kernel fault in log"
 grep -q 'module loaded' "$LOG" || bad "module did not load"
 grep -q '\[init\] done' "$LOG" || bad "guest never reached clean shutdown"
+[ "$(grep -c '\[init\] module unloaded' "$LOG")" = 2 ] || bad "unload/reload cycle did not complete"
 if [ $CARD = 1 ]; then
 	grep -q '/dev/rpp[0-9]* ready' "$LOG" || bad "probe did not complete"
 	grep -q 'MPU firmware booted\|already loaded' "$LOG" || echo "NOTE: MPU not reported booted (not necessarily a failure)"

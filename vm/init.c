@@ -55,6 +55,26 @@ int main(void)
 			_exit(1);
 		}
 		wait(NULL);
+
+		/* remove path + second probe (firmware already running) + remove */
+		for (int round = 1; round <= 2; round++) {
+			puts("[init] unloading rpp");
+			if (syscall(SYS_delete_module, "rpp", O_NONBLOCK)) {
+				perror("[init] delete_module");
+				break;
+			}
+			puts("[init] module unloaded");
+			if (round == 2)
+				break;
+			puts("[init] reloading /rpp.ko");
+			lseek(fd, 0, SEEK_SET);
+			if (syscall(SYS_finit_module, fd, params, 0)) {
+				perror("[init] finit_module (reload)");
+				break;
+			}
+			puts("[init] module reloaded");
+			sleep(1);
+		}
 	}
 	puts("[init] done, powering off");
 	sync();
