@@ -255,18 +255,22 @@ void rpp_mpu_post_boot(struct rpp_dev *rdev)
 	u32 def;
 	int ret;
 
+	if (!mpu_cmds) {
+		/*
+		 * Default: touch nothing beyond what the firmware loader already
+		 * proved safe. The version block lives at a device address never
+		 * read before (cmd_base), and only the frequency encoder needs it.
+		 */
+		dev_info(rdev->dev, "MPU mailbox commands disabled (mpu_cmds=0)\n");
+		return;
+	}
+
 	if (rdev->cfg_version < 3 || rdev->cmd_base == CMD_BASE_BAR)
 		memcpy_fromio(rdev->version_info, rdev->bar[RPP_BAR_MEM], RPP_MPU_INFO_SIZE);
 	else if (rpp_mpu_xfer(rdev, RPP_DEV_MPU_BASE + rdev->cmd_base, rdev->version_info,
 			      RPP_MPU_INFO_SIZE, RPP_XFER_READ, 100000))
 		dev_warn(rdev->dev, "version block read failed\n");
 	dev_info(rdev->dev, "MPU version block: %*ph\n", 16, rdev->version_info);
-
-	if (!mpu_cmds) {
-		/* state the firmware boots in; Windows would now command "active" */
-		dev_info(rdev->dev, "MPU mailbox commands disabled (mpu_cmds=0)\n");
-		return;
-	}
 
 	if (first) {
 		rdev->power_state = 0;
