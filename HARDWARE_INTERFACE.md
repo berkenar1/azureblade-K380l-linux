@@ -568,3 +568,30 @@ MSI message address.
 - Reload path: status 0xABCD -> "already loaded", config record read back (version 4).
 - eDMA host<->device round-trip at dev 0x1000000: 4 B, 4 KB, 1 MB byte-exact (H3, H4, H5 hold).
 - BAR0 mmap at offset X reads the same bytes eDMA wrote to device address X: iATU inbound 0 maps BAR0 -> dev addr 0.
+
+## Linux ioctl port status (2026-10-24)
+All 14 Windows ioctls have a Linux counterpart (driver/rpp_uapi.h). Hardware status:
+
+| Win code | Linux | Verified on card |
+|---|---|---|
+| 0x900 PING, 0x901/0x903 BAR map, 0x902 hw_param 1/2/4/5/8 | same | yes |
+| 0x917/0x918 bounce DMA | DMA_WRITE/READ | yes (4 B..1 MB, byte exact) |
+| 0x902 hw_param 6/7 | power / freq state | no |
+| 0x90a/0x90b user events | eventfd, index 0 = DMA done, 1 = MPU msg | no |
+| 0x90e MPU message | GET_MSG, filled by MSI vector 1 ISR | no (needs msi_vecs=16) |
+| 0x90f/0x910 MDL DMA | DMA_WRITE_ZC/READ_ZC (pin_user_pages + SG) | no |
+| 0x914 set param | SET_PARAM 0x10000 power / 0x20000 freq / 0x30000 idle | no (needs mpu_cmds) |
+| 0x915/0x916 | RELEASE / ACQUIRE | no (no-op without mpu_cmds bit0) |
+
+MPU mailbox (FUN_14000fd68 / FUN_1400102d0), MPU address 0x1010000000 + cmd_base:
+`+0x90 magic (0xabcd4405 power / 0xabcd4406 freq), +0x94 arg, +0x98 0x89abcdef`;
+acks at `+0x34` (power 0/1) and `+0x38` (freq echo, BAR path only).
+Frequency encoding (FUN_140010720, firmware version >= 0x134da7b):
+`mhz << 17 | vdd << 8 | (param & 3) | 0x18`, table index = (param >> 3) & 0xf,
+tables at .rdata 0x140016cc0 (chip 7, 1000..400 MHz) and 0x140016d00/d40 (800..400 MHz).
+
+**Host panic, 2026-10-24 07:10.** The first VM run with this code (mailbox commands
+sent at boot + 16 MSI vectors) panicked the HOST even though the card was passed
+through via vfio. The guest log was lost. Both features are now opt-in
+(`mpu_cmds=`, `msi_vecs=`) and vm/test.sh fsyncs guest output per line.
+Bisect order: default, msi_vecs=16, +mpu_cmds=1, +mpu_cmds=3.
