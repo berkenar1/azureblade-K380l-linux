@@ -168,6 +168,64 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	/*
+	 * 7. eDMA data path: host -> device DDR -> host, plus a cross-check of the
+	 * same bytes through the BAR0 mmap (BAR0 = device address 0 via iATU).
+	 * Uses DDR at 16 MB, well away from the MPU address space (0x10_1000_0000+).
+	 */
+	{
+		const uint64_t dev = 0x1000000;
+		const uint32_t sizes[] = { 4, 4096, 1 << 20 };
+		int fail = 0;
+
+		for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+			uint32_t n = sizes[s];
+			uint8_t *out = malloc(n), *in = calloc(1, n);
+
+			for (uint32_t i = 0; i < n; i++)
+				out[i] = (uint8_t)(i * 31 + s * 7 + 0x5a);
+			struct rpp_dma_xfer w = { .size = n, .host_addr = (uintptr_t)out, .dev_addr = dev };
+			struct rpp_dma_xfer r = { .size = n, .host_addr = (uintptr_t)in, .dev_addr = dev };
+
+			if (ioctl(fd, RPP_IOCTL_DMA_WRITE, &w)) {
+				printf("[-] DMA write %u B: %s\n", n, strerror(errno));
+				fail = 1;
+			} else if (ioctl(fd, RPP_IOCTL_DMA_READ, &r)) {
+				printf("[-] DMA read %u B: %s\n", n, strerror(errno));
+				fail = 1;
+			} else if (memcmp(out, in, n)) {
+				uint32_t i = 0;
+				while (out[i] == in[i]) i++;
+				printf("[-] DMA round-trip %u B MISMATCH at +%u: wrote %02x read %02x\n",
+				       n, i, out[i], in[i]);
+				fail = 1;
+			} else {
+				printf("[+] DMA round-trip %u B OK\n", n);
+			}
+
+			if (!fail && s == 1) {
+				uint8_t *m = mmap(NULL, 1 << 24 | 4096, PROT_READ, MAP_SHARED, fd, 0);
+				if (m == MAP_FAILED) {
+					perror("[-] mmap BAR0 for cross-check");
+				} else {
+					volatile uint8_t *p = m + dev;
+					uint32_t i;
+					for (i = 0; i < n && p[i] == out[i]; i++)
+						;
+					if (i == n)
+						printf("[+] BAR0 mmap sees DMA-written data (iATU dev 0 == BAR0)\n");
+					else
+						printf("[!] BAR0 mmap differs at +%u (%02x vs %02x): BAR0 is not dev addr 0\n",
+						       i, p[i], out[i]);
+					munmap(m, 1 << 24 | 4096);
+				}
+			}
+			free(out);
+			free(in);
+		}
+		printf(fail ? "[-] DMA data path FAILED\n" : "[+] DMA data path works\n");
+	}
+
 	printf("\n[+] Verification completed successfully.\n");
 	close(fd);
 	return 0;

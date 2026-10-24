@@ -66,7 +66,8 @@ grep -q '\[init\] done' "$LOG" || bad "guest never reached clean shutdown"
 if [ $CARD = 1 ]; then
 	grep -q '/dev/rpp[0-9]* ready' "$LOG" || bad "probe did not complete"
 	grep -q 'MPU firmware booted\|already loaded' "$LOG" || echo "NOTE: MPU not reported booted (not necessarily a failure)"
+	grep -q 'DMA data path works' "$LOG" || bad "DMA round-trip failed"
 fi
-grep -E 'rpp|\[init\]|eDMA|MPU' "$LOG" | tail -25
+grep -E 'rpp|\[init\]|eDMA|MPU|DMA|BAR0' "$LOG" | tail -30
 [ $FAIL = 0 ] && echo "PASS" || echo "FAILED - full log: $LOG"
 exit $FAIL
