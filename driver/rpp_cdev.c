@@ -128,6 +128,17 @@ int rpp_xfer_check(const struct rpp_dma_xfer *x, bool zc, u64 *dev, u64 *host)
 	u64 span = (u64)x->host_offset + x->size;
 	u64 d = x->dev_addr;
 
+	/*
+	 * ABI gate (finding #3). The historical layout had the same 0x40 size
+	 * and the same ioctl numbers but a different field order; its word at
+	 * +0x0c was a zero reserved field. Requiring a positive self-identifier
+	 * here rejects any stale or unstamped request before a single page is
+	 * pinned, mapped, or an eDMA descriptor is written. This runs first so
+	 * no DMA side effect can precede the check.
+	 */
+	if (x->abi != RPP_DMA_ABI)
+		return -EINVAL;
+
 	if (!x->size || x->size > DW_EDMA_MAX_XFER)
 		return -EINVAL;
 	if (x->mem_size > RPP_XFER_MAX_MEM || (x->mem_size && span > x->mem_size))

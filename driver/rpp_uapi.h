@@ -49,13 +49,29 @@ struct rpp_hw_params {
  *                 [host_addr, host_addr + mem_size). mem_size 0 = just enough.
  *   device range  zero-copy: dev_addr + dev_offset; bounce: dev_addr
  *                 (Windows ignores dev_offset on 0x917/0x918).
+ *
+ * ABI identification. An earlier in-development layout (git 157f8da and before)
+ * had the SAME 0x40 size and the SAME ioctl numbers but placed dev_addr at
+ * +0x18 and mem_size at +0x24. Because _IOW() encodes only the struct size,
+ * the command value is identical across the two layouts, so the kernel cannot
+ * tell them apart from the ioctl number. A stale caller's dev_addr would be
+ * read as this layout's mem_size (and vice-versa), misdirecting DMA.
+ *
+ * The `abi` field is a positive, required self-identifier placed where the old
+ * layout had a reserved (must-be-zero) word. A caller that does not set it to
+ * RPP_DMA_ABI is rejected by rpp_xfer_check() BEFORE any DMA is programmed.
+ * This is an explicit ABI handshake, not field-value sniffing: the kernel does
+ * not guess whether a request "looks old"; it requires each request to declare
+ * this layout. Callers compiled against this header set `abi` via the
+ * RPP_DMA_XFER_INIT initializer (or assign it directly).
  */
+#define RPP_DMA_ABI		0x52504132u	/* 'RPA2' little-endian sentinel */
 struct rpp_dma_xfer {
 	__u8  mode;		/* +0x00 logged only */
 	__u8  pad0[3];
 	__u32 size;		/* +0x04 <= 0x04000000 */
 	__u32 host_offset;	/* +0x08 */
-	__u32 pad1;
+	__u32 abi;		/* +0x0c must equal RPP_DMA_ABI (old layout: reserved0) */
 	__u64 host_addr;	/* +0x10 user virtual address */
 	__u64 mem_size;		/* +0x18 <= 0x20000000 (Windows MDL length) */
 	__u64 reserved;		/* +0x20 Windows stores its MDL here; ignored */
@@ -68,6 +84,8 @@ struct rpp_dma_xfer {
 #define RPP_XFER_MAX_MEM	0x20000000u	/* mem_size limit */
 #define RPP_XFER_CHAN_A		2
 #define RPP_XFER_CHAN_B		3
+/* Zero-inits every field and stamps the ABI; use for all new callers. */
+#define RPP_DMA_XFER_INIT	((struct rpp_dma_xfer){ .abi = RPP_DMA_ABI })
 
 /*
  * 0x90a / 0x90b: completion events. Windows takes an event HANDLE; Linux takes
@@ -136,6 +154,7 @@ RPP_ABI_ASSERT(rpp_dma_xfer, 0x40);
 	RPP_STATIC_ASSERT(__builtin_offsetof(struct t, f) == (n), #t "." #f)
 RPP_ABI_OFF(rpp_dma_xfer, size, 0x04);
 RPP_ABI_OFF(rpp_dma_xfer, host_offset, 0x08);
+RPP_ABI_OFF(rpp_dma_xfer, abi, 0x0c);
 RPP_ABI_OFF(rpp_dma_xfer, host_addr, 0x10);
 RPP_ABI_OFF(rpp_dma_xfer, mem_size, 0x18);
 RPP_ABI_OFF(rpp_dma_xfer, dev_offset, 0x28);

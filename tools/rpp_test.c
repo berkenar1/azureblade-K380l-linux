@@ -142,8 +142,8 @@ int main(int argc, char *argv[])
 
 			for (uint32_t i = 0; i < n; i++)
 				out[i] = (uint8_t)(i * 31 + s * 7 + 0x5a);
-			struct rpp_dma_xfer w = { .size = n, .host_addr = (uintptr_t)out, .dev_addr = dev, .chan = RPP_XFER_CHAN_A };
-			struct rpp_dma_xfer r = { .size = n, .host_addr = (uintptr_t)in, .dev_addr = dev, .chan = RPP_XFER_CHAN_A };
+			struct rpp_dma_xfer w = { .abi = RPP_DMA_ABI, .size = n, .host_addr = (uintptr_t)out, .dev_addr = dev, .chan = RPP_XFER_CHAN_A };
+			struct rpp_dma_xfer r = { .abi = RPP_DMA_ABI, .size = n, .host_addr = (uintptr_t)in, .dev_addr = dev, .chan = RPP_XFER_CHAN_A };
 
 			if (ioctl(fd, RPP_IOCTL_DMA_WRITE, &w)) {
 				printf("[-] DMA write %u B: %s\n", n, strerror(errno));
@@ -246,8 +246,8 @@ power_done:
 			ok = 0, printf("[-] REG_EVENT: %s\n", strerror(errno));
 		for (uint32_t i = 0; i < n; i++)
 			out[i] = (uint8_t)(i * 13 + 7);
-		struct rpp_dma_xfer w = { .size = n, .host_addr = (uintptr_t)out, .dev_addr = 0x2000000 };
-		struct rpp_dma_xfer r = { .size = n, .host_addr = (uintptr_t)in, .dev_addr = 0x2000000 };
+		struct rpp_dma_xfer w = { .abi = RPP_DMA_ABI, .size = n, .host_addr = (uintptr_t)out, .dev_addr = 0x2000000 };
+		struct rpp_dma_xfer r = { .abi = RPP_DMA_ABI, .size = n, .host_addr = (uintptr_t)in, .dev_addr = 0x2000000 };
 		if (ioctl(fd, RPP_IOCTL_DMA_WRITE_ZC, &w) || ioctl(fd, RPP_IOCTL_DMA_READ_ZC, &r))
 			ok = 0, printf("[-] zero-copy DMA: %s\n", strerror(errno));
 		else if (memcmp(out, in, n))

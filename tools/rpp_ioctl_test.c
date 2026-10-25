@@ -24,7 +24,7 @@ static int fd, fails, passes;
 
 static int xfer(unsigned long cmd, void *buf, uint32_t n, uint64_t dev)
 {
-	struct rpp_dma_xfer x = { .size = n, .host_addr = (uintptr_t)buf, .dev_addr = dev,
+	struct rpp_dma_xfer x = { .abi = RPP_DMA_ABI, .size = n, .host_addr = (uintptr_t)buf, .dev_addr = dev,
 				  .chan = RPP_XFER_CHAN_A };
 
 	return ioctl(fd, cmd, &x);
@@ -34,7 +34,7 @@ static int xfer(unsigned long cmd, void *buf, uint32_t n, uint64_t dev)
 static int xfer2(unsigned long cmd, void *base, uint32_t hoff, uint64_t mem, uint32_t n,
 		 uint64_t dev, uint32_t doff, uint8_t chan)
 {
-	struct rpp_dma_xfer x = { .size = n, .host_addr = (uintptr_t)base, .host_offset = hoff,
+	struct rpp_dma_xfer x = { .abi = RPP_DMA_ABI, .size = n, .host_addr = (uintptr_t)base, .host_offset = hoff,
 				  .mem_size = mem, .dev_addr = dev, .dev_offset = doff,
 				  .chan = chan };
 
@@ -157,6 +157,30 @@ int main(int argc, char **argv)
 		     xfer2(RPP_IOCTL_DMA_WRITE, a, 0, 0, 16, 0, 0, 0) && errno == EINVAL);
 		CASE("bounce: chan 3 accepted",
 		     !xfer2(RPP_IOCTL_DMA_WRITE, a, 0, 0, 16, 0x5000, 0, 3));
+		/*
+		 * ABI gate (finding #3). A request that does not carry the ABI
+		 * stamp is the shape a stale caller built against the old 0x40
+		 * layout would present. It must be rejected with EINVAL before
+		 * any transfer, while a correctly stamped request still works.
+		 * This asserts the gate is a positive handshake, not luck.
+		 */
+		{
+			struct rpp_dma_xfer stale = { .size = 64, .host_addr = (uintptr_t)a,
+						      .dev_addr = 0x5000, .chan = RPP_XFER_CHAN_A };
+			struct rpp_dma_xfer ok = stale;
+
+			/* stale.abi == 0 (the old layout's reserved word) */
+			CASE("abi: unstamped request rejected before DMA (-EINVAL)",
+			     ioctl(fd, RPP_IOCTL_DMA_WRITE, &stale) && errno == EINVAL);
+			CASE("abi: unstamped zero-copy request rejected (-EINVAL)",
+			     ioctl(fd, RPP_IOCTL_DMA_WRITE_ZC, &stale) && errno == EINVAL);
+			stale.abi = RPP_DMA_ABI - 1;	/* wrong magic, not just zero */
+			CASE("abi: wrong magic rejected (-EINVAL)",
+			     ioctl(fd, RPP_IOCTL_DMA_WRITE, &stale) && errno == EINVAL);
+			ok.abi = RPP_DMA_ABI;
+			CASE("abi: correctly stamped request still accepted",
+			     !ioctl(fd, RPP_IOCTL_DMA_WRITE, &ok));
+		}
 		/* zc: device side is dev_addr + dev_offset; host side host_addr + host_offset */
 		CASE("zc: dev_offset and host_offset both applied",
 		     !xfer2(RPP_IOCTL_DMA_WRITE_ZC, a, 40, 40 + 300, 300, 0x60000, 0x123, 0) &&
