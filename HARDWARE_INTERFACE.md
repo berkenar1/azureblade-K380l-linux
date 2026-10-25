@@ -19,6 +19,10 @@ Source tree (from leftover debug paths):
 `rpp_drv_win/driver/{Device,Queue,rpp_dev,rpp_mod,rpp_dma,rpp_hal_dma}.c`.
 PDB: `rpp_drv_win.pdb`. Vendor: XDL Technologies Inc.
 
+The shipped installer `yalc037fft930gh0.exe` is an Inno Setup self-extracting archive.
+Unpacking via `innoextract yalc037fft930gh0.exe` outputs files into
+`code$GetExtractPath$/Source/` (represented in this repository under `extracted/`).
+
 ## 2. PCIe identity
 
 - **VID:DID = `1F2E:00C1`**, subsystem `17AA:3801` (Lenovo). This is the
@@ -608,3 +612,88 @@ sent at boot + 16 MSI vectors) panicked the HOST even though the card was passed
 through via vfio. The guest log was lost. Both features are now opt-in
 (`mpu_cmds=`, `msi_vecs=`) and vm/test.sh fsyncs guest output per line.
 Bisect order: default, msi_vecs=16, +mpu_cmds=1, +mpu_cmds=3.
+
+### Decompile cross-check of the ported ioctls (2026-10-24)
+
+Each Linux handler was re-read against its Windows function. Result:
+
+| Ioctl | Windows | Verdict |
+|---|---|---|
+| 0x902 6/7 | `FUN_14001f914`: u32 at data+0 from devext `+0xfc8` / `+0xfd0` | match |
+| 0x915 | `FUN_14001f59c`: if no event users (`+0xf58`==0) set power to `+0xfd8` | match |
+| 0x916 | `FUN_14001f778`: if no event users and power==0, set power 1 | match |
+| 0x90a/0x90b | `FUN_140004018`/`43ac`: index<16, per-process slot, index 1 fires at once if msgs queued, unregister of free slot fails | match |
+| events fired | index 0 by eDMA DPC `FUN_14000a7d0`, index 1 by msg ISR `FUN_14000b1c0` | match (Linux fires index 0 for user DMA ioctls only) |
+| 0x90e | `FUN_14001fbe0`: pop one 0x40 record from the 0x10000 B ring, fail if empty; ISR drops oldest when full | match |
+| 0x914 power/freq | `FUN_14000fb18`/`FUN_140010720` hold **both** DMA mutexes `+0xe20`/`+0xe50` | **fixed** (Linux held neither) |
+| 0x914 idle | `FUN_14000f7d0`: returns 0 for any arg when `+0xf68` clear | **fixed** (Linux rejected arg>1) |
+| 0x90f/0x910 | descriptor layout above | **fixed** (wrong field offsets) |
+| freq tables | 3 tables, chip 8 (`d00`) and other (`d40`) byte-identical | match (Linux uses 2) |
+
+Sim checks (`vm/sim_test.sh`): the sim refuses an eDMA transfer whose engine
+lock is not held, and a 5-process stress (zero-copy/bounce DMA with data checks,
+events, messages, power/freq) runs in both rounds. Injected faults caught: wrong
+dev_offset, no chan check, no mem_size check, dropped host_offset, acquire
+ignoring event users, missing zero-copy lock, mailbox self-deadlock, pin leak,
+release not lowering power.
+
+## 16. Linux Driver Architecture & Module Parameters
+
+The Linux driver implementation (`driver/`) maps the reverse-engineered hardware interface
+into a modular kernel module (`rpp.ko`) with bounded DMA-fault containment
+(see §18): a transfer whose stop cannot be proven is quarantined rather than
+freed, and an all-ones register read latches the device dead and suppresses
+further MMIO. These are terminal containment states, not crash recovery.
+
+### 16.1 Module Parameters
+
+| Parameter | Type | Default | Purpose |
+|---|---|---|---|
+| `sim` | `bool` | `0` | Exposes a simulated software card (`faux_device`) without touching hardware. Bypasses PCIe probe and implements memory copies via DDR/MPU RAM buffers. |
+| `stage` | `uint` | `2` | Bring-up bisection depth: `0` = map BARs + read-only check; `1` = + eDMA/iATU init; `2` = + firmware load (full bring-up). Logs each step with `KERN_EMERG`. |
+| `mpu_cmds` | `uint` | `0` | Enables MPU mailbox commands: `bit 0` = power state (`0xabcd4405`), `bit 1` = frequency (`0xabcd4406`). Kept `0` by default: on 2026-10-24 a run that sent these commands ended in a host freeze / unplanned reboot (no MCE, AER, or panic evidence was retained), so the path stays opt-in until root-caused. |
+| `msi_vecs` | `uint` | `1` | Number of MSI interrupt vectors requested (`1` = eDMA only; `16` = eDMA + vector 1 MPU messages + vector 10 MPU notifications). |
+| `workmode` | `uint` | `0xffffffff` | WorkingModeConfig override (values 0–3 override the config record's low nibble, mirroring Windows registry `HKLM\...\Rpp\Parameters\WorkingModeConfig`). |
+
+### 16.2 Memory & BAR Mapping ABI
+- **Revocable mmap**: Userspace can map BARs into virtual memory. BAR slot selection is encoded in the file offset:
+  `slot = vma->vm_pgoff >> (RPP_MMAP_SLOT_SHIFT - PAGE_SHIFT)` (`RPP_MMAP_SLOT_SHIFT = 29`):
+  - Offset `0x00000000`: BAR 0 (128 MiB SRAM)
+  - Offset `0x20000000`: BAR 2 (2 MiB eDMA aperture)
+  - Offset `0x40000000`: BAR 4 (4 MiB MPU/DBI window)
+- All opens of one device share the character device inode's `address_space` (set in `rpp_fops_open` via `filp->f_mapping`). On driver unbind or unload, `rpp_cdev_unregister` revokes every mapping at once with `unmap_mapping_range` on that shared inode; there is no per-VMA list.
+
+## 17. Verification Tools & Testing Infrastructure
+
+1. **`vm/sim_test.sh`**:
+   Boots a local KVM guest without hardware, loads `rpp.ko sim=1`, and runs `rpp_ioctl_test` and `rpp_test` with mailbox disabled and enabled. Confirms the simulation suite passes and the module unloads cleanly; not a memory-safety proof (the sim runs without KASAN/lockdep and never touches real MMIO).
+2. **`vm/test.sh`**:
+   Automated pass-through test framework. Unbinds the accelerator (`0000:04:00.0`) from the host driver, binds to `vfio-pci`, packages `vm/initramfs.cpio.gz`, launches QEMU, line-by-line fsyncs guest serial output to survive host panics, and grades execution logs.
+3. **`tools/rpp_ioctl_test.c`**:
+   Regression test suite that exercises all 14 IOCTLs under simulation; hardware coverage remains limited. Covers zero-copy buffer alignments, unaligned single-byte transfers, page boundary straddles, bad pointer rejection (`EFAULT`), eventfd triggers, and MPU queue semantics.
+4. **`tools/test_blob.c` & `tools/blob_plan.py`**:
+   Independent firmware blob validation and cross-checking. Verifies the CRC-32 reverse lookup table, config record discovery, and DMA plan against the binary specification without executing kernel code.
+
+## 18. DMA Fault Containment (P1/P2)
+
+Engine-poison, device-dead, and quarantine retention are **terminal** in the
+current driver. No in-tree path clears them or drains quarantine.
+
+- **Device-dead** means the driver stops issuing MMIO and rejects
+  hardware-touching operations. It does **not** prove that an outstanding DMA
+  transfer has stopped; safety is provided by retaining quarantined buffers and
+  pinned pages (the engine may still reach that memory, so it is never freed).
+
+- **`RPP_REG_DEAD` is 0.** It is not evidence of a live register value. Existing
+  liveness checks test for all-ones (`0xffffffff`), so a dead read can never
+  satisfy them.
+
+- **BAR `mmap()` remains available after device-dead.** Userspace may read the
+  BAR directly, but the kernel will not issue further MMIO.
+
+- **`rdev->dead` is the character-device teardown flag; `rdev->device_dead` is
+  the P2 bus-loss latch. They are distinct.**
+
+- **Recovery is not implemented.** A future reset path must prove that
+  outstanding DMA can no longer access retained memory before quarantine can be
+  drained.
