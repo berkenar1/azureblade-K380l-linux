@@ -261,6 +261,27 @@ static long rpp_fops_ioctl(struct file *filp, unsigned int cmd,
 		return -ENODEV;
 	}
 
+	/*
+	 * P2: once the device is dead, any ioctl that would reach hardware
+	 * returns -ENODEV. PING, BAR map/unmap (cached info), hw_param and the
+	 * message queue drain do not touch live registers and still work.
+	 */
+	if (rpp_dev_is_dead(rdev)) {
+		switch (cmd) {
+		case RPP_IOCTL_DMA_WRITE:
+		case RPP_IOCTL_DMA_READ:
+		case RPP_IOCTL_DMA_WRITE_ZC:
+		case RPP_IOCTL_DMA_READ_ZC:
+		case RPP_IOCTL_SET_PARAM:
+		case RPP_IOCTL_RELEASE:
+		case RPP_IOCTL_ACQUIRE:
+			up_read(&rdev->lifetime);
+			return -ENODEV;
+		default:
+			break;
+		}
+	}
+
 	switch (cmd) {
 	case RPP_IOCTL_PING:
 		ret = 0;

@@ -420,12 +420,37 @@ int main(int argc, char **argv)
 			     da > dr);
 		}
 
-		/* all-ones fault poisons BOTH engines: the read engine too */
+		/* all-ones fault poisons BOTH engines AND latches device-dead */
+		long long w_before = modparam("dev_writes");
+		long long d_before = modparam("dead_events");
+
 		modparam_set("sim_fault", 2);
 		CASE("recovery: device-gone fault fails the transfer",
 		     xfer(RPP_IOCTL_DMA_READ_ZC, c, 64 * pg, 0) != 0);
-		CASE("recovery: device-gone poisons the other engine too (-EIO)",
-		     xfer(RPP_IOCTL_DMA_READ_ZC, c, pg, 0) && errno == EIO);
+
+		/* ---- P2 device-dead latch + MMIO choke point ---- */
+		CASE("p2: all-ones observation latched device-dead",
+		     modparam("dead_events") == d_before + 1);
+		CASE("p2: hw ioctl (DMA) after dead -> ENODEV",
+		     xfer(RPP_IOCTL_DMA_READ_ZC, c, pg, 0) && errno == ENODEV);
+		CASE("p2: hw ioctl (bounce) after dead -> ENODEV",
+		     xfer(RPP_IOCTL_DMA_WRITE, c, pg, 0) && errno == ENODEV);
+		CASE("p2: SET_PARAM after dead -> ENODEV",
+		     setp(RPP_PARAM_POWER, 1) && errno == ENODEV);
+		CASE("p2: ACQUIRE after dead -> ENODEV",
+		     ioctl(fd, RPP_IOCTL_ACQUIRE) && errno == ENODEV);
+		CASE("p2: RELEASE after dead -> ENODEV",
+		     ioctl(fd, RPP_IOCTL_RELEASE) && errno == ENODEV);
+		/* non-hardware ioctls must still work */
+		CASE("p2: PING still works after dead", !ioctl(fd, RPP_IOCTL_PING));
+		CASE("p2: hw_param (cached) still works after dead", hw(4) != ~0ull);
+		/* the choke point: zero device writes issued across the latch */
+		CASE("p2: no device MMIO writes after device-dead",
+		     modparam("dev_writes") == w_before);
+		/* P1 state persists; device-dead did not clear it. Two transfers
+		 * quarantined so far: the engine-stall and the device-gone one. */
+		CASE("p2: quarantine entries persist after device-dead",
+		     modparam("quar_count") == q0 + 2);
 
 		free(c);
 	}

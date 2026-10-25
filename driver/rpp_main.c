@@ -105,6 +105,7 @@ static int rpp_probe_dbi(struct rpp_dev *rdev)
 	rpp_step(rdev, "eDMA CTRL %#x", ctrl);
 	if (id == 0xffffffff || ctrl == 0xffffffff) {
 		dev_err(rdev->dev, "DBI window not responding, refusing to touch hardware\n");
+		rpp_mark_dead(rdev, "probe-dbi");
 		return -ENODEV;
 	}
 	return 0;
@@ -212,9 +213,11 @@ static int rpp_bring_up(struct rpp_dev *rdev)
 	if (!ret && rdev->fw_loaded)
 		rpp_mpu_post_boot(rdev);
 
-	/* FUN_1400050d8 tail: clear all eDMA done/abort status */
-	iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_WRITE_INT_CLEAR);
-	iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_READ_INT_CLEAR);
+	/* FUN_1400050d8 tail: clear all eDMA done/abort status (skip if gone) */
+	if (!rpp_dev_is_dead(rdev)) {
+		iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_WRITE_INT_CLEAR);
+		iowrite32(DW_EDMA_INT_CLEAR_ALL, rdev->edma + DW_EDMA_READ_INT_CLEAR);
+	}
 	return 0;
 }
 

@@ -81,15 +81,29 @@ static void __iomem *reg_addr(struct rpp_dev *rdev, u32 addr)
 
 u32 rpp_reg_read(struct rpp_dev *rdev, u32 addr)
 {
-	void __iomem *p = reg_addr(rdev, addr);
+	void __iomem *p;
 
-	return p ? ioread32(p) : 0;
+	if (rpp_dev_is_dead(rdev))
+		return RPP_REG_DEAD;
+	p = reg_addr(rdev, addr);
+	if (!p)
+		return 0;
+	{
+		u32 v = ioread32(p);
+
+		if (v == 0xffffffff)
+			rpp_mark_dead(rdev, "reg");
+		return v;
+	}
 }
 
 void rpp_reg_write(struct rpp_dev *rdev, u32 addr, u32 val)
 {
-	void __iomem *p = reg_addr(rdev, addr);
+	void __iomem *p;
 
+	if (rpp_dev_is_dead(rdev))
+		return;
+	p = reg_addr(rdev, addr);
 	if (p)
 		iowrite32(val, p);
 }
@@ -103,6 +117,8 @@ static int mbox_send(struct rpp_dev *rdev, u32 magic, u32 arg)
 {
 	__le32 m[3] = { cpu_to_le32(magic), cpu_to_le32(arg), cpu_to_le32(MBOX_TAIL) };
 
+	if (rpp_dev_is_dead(rdev))
+		return -ENODEV;
 	if (rdev->cmd_base == CMD_BASE_BAR) {
 		iowrite32(magic, rdev->bar[RPP_BAR_MEM] + MBOX_OFF);
 		iowrite32(arg, rdev->bar[RPP_BAR_MEM] + MBOX_OFF + 4);
@@ -118,6 +134,10 @@ static int mbox_ack(struct rpp_dev *rdev, u32 off, u32 *val)
 	__le32 v = cpu_to_le32(~0u);
 	int ret = 0;
 
+	if (rpp_dev_is_dead(rdev)) {
+		*val = RPP_REG_DEAD;
+		return -ENODEV;
+	}
 	if (rdev->cmd_base == CMD_BASE_BAR)
 		*val = ioread32(rdev->bar[RPP_BAR_MEM] + off);
 	else {
@@ -270,6 +290,8 @@ void rpp_mpu_post_boot(struct rpp_dev *rdev)
 		dev_info(rdev->dev, "MPU mailbox commands disabled (mpu_cmds=0)\n");
 		return;
 	}
+	if (rpp_dev_is_dead(rdev))
+		return;
 
 	if (rdev->cfg_version < 3 || rdev->cmd_base == CMD_BASE_BAR)
 		memcpy_fromio(rdev->version_info, rdev->bar[RPP_BAR_MEM], RPP_MPU_INFO_SIZE);
@@ -402,7 +424,7 @@ irqreturn_t rpp_msg_irq(int irq, void *data)
 	m.status = rpp_reg_read(rdev, MSG_REG_STATUS);
 	m.payload_off = rpp_reg_read(rdev, MSG_REG_OFF);
 	rpp_reg_write(rdev, MSG_REG_ACK, 1);
-	if (!rdev->sim && m.payload_off < 0x7ffffdc &&
+	if (!rdev->sim && !rpp_dev_is_dead(rdev) && m.payload_off < 0x7ffffdc &&
 	    m.payload_off + 32 <= rdev->bar_len[RPP_BAR_MEM])
 		for (i = 0; i < 8; i++)
 			m.payload[i] = ioread32(rdev->bar[RPP_BAR_MEM] + m.payload_off + i * 4);

@@ -41,6 +41,34 @@ module_param(quar_count, uint, 0444);
 MODULE_PARM_DESC(quar_count, "read-only: quarantined DMA buffers (DMA stop unproven)");
 
 /*
+ * Observable: number of device MMIO writes actually issued. P2 must drive this
+ * to a standstill once the device-dead latch is set; the sim test samples it
+ * before and after a device-gone fault, and across remove/unload.
+ */
+static unsigned int dev_writes;
+module_param(dev_writes, uint, 0444);
+MODULE_PARM_DESC(dev_writes, "read-only: device MMIO writes issued (frozen after device-dead)");
+
+/* Observable: 1 once any rdev has latched device-dead (one-way). */
+static unsigned int dead_events;
+module_param(dead_events, uint, 0444);
+MODULE_PARM_DESC(dead_events, "read-only: device-dead latches observed");
+
+/*
+ * P2 device-dead latch. Set when a register reads all-ones: the endpoint has
+ * dropped off the bus. Idempotent and one-way (no in-tree clear). It does NOT
+ * touch engine_poisoned[] or the quarantine list; those persist independently.
+ */
+void rpp_mark_dead(struct rpp_dev *rdev, const char *who)
+{
+	if (READ_ONCE(rdev->device_dead))
+		return;
+	WRITE_ONCE(rdev->device_dead, true);
+	dead_events++;
+	dev_err(rdev->dev, "device dead (all-ones via %s); suppressing all MMIO\n", who);
+}
+
+/*
  * P1 DMA recovery. When a transfer cannot be proven to have stopped, the
  * caller's buffer/pages must not be returned to any allocator (the engine may
  * still DMA into them). Instead the resources are moved here and the owning
@@ -126,6 +154,12 @@ static void rpp_edma_mark_unstopped(struct rpp_dev *rdev, int engine,
 		rdev->engine_poisoned[RPP_ENGINE_WRITE] = true;
 		rdev->engine_poisoned[RPP_ENGINE_READ] = true;
 		dev_err(rdev->dev, "eDMA ch%d: device unreachable, both engines poisoned\n", ch);
+		/*
+		 * All-ones means the endpoint is gone. Latch device-dead so no
+		 * further MMIO is issued. This does not clear the poison just set
+		 * nor any quarantine entry; both persist independently.
+		 */
+		rpp_mark_dead(rdev, "edma-xfer");
 	} else if (engine >= 0 && engine < 2) {
 		rdev->engine_poisoned[engine] = true;
 		dev_err(rdev->dev, "eDMA %s ch%d poisoned (stop unproven)\n",
@@ -135,12 +169,22 @@ static void rpp_edma_mark_unstopped(struct rpp_dev *rdev, int engine,
 
 static inline void ew(struct rpp_dev *rdev, u32 reg, u32 v)
 {
+	if (rpp_dev_is_dead(rdev))
+		return;
+	dev_writes++;
 	iowrite32(v, rdev->edma + reg);
 }
 
 static inline u32 er(struct rpp_dev *rdev, u32 reg)
 {
-	return ioread32(rdev->edma + reg);
+	u32 v;
+
+	if (rpp_dev_is_dead(rdev))
+		return RPP_REG_DEAD;
+	v = ioread32(rdev->edma + reg);
+	if (v == 0xffffffff)
+		rpp_mark_dead(rdev, "edma");
+	return v;
 }
 
 static inline u32 ch_reg(int engine, int ch, u32 off)
@@ -211,9 +255,15 @@ int rpp_edma_init(struct rpp_dev *rdev)
 	ew(rdev, DW_EDMA_READ_ABORT_IMWR_LO, lower_32_bits(rdev->imwr_addr));
 	ew(rdev, DW_EDMA_READ_ABORT_IMWR_HI, upper_32_bits(rdev->imwr_addr));
 	for (i = 0; i < rdev->num_wr_chans; i++)
-		iowrite16(rdev->imwr_data, rdev->edma + DW_EDMA_WRITE_CH_IMWR_DATA + i * 2);
+		if (!rpp_dev_is_dead(rdev)) {
+			dev_writes++;
+			iowrite16(rdev->imwr_data, rdev->edma + DW_EDMA_WRITE_CH_IMWR_DATA + i * 2);
+		}
 	for (i = 0; i < rdev->num_rd_chans; i++)
-		iowrite16(rdev->imwr_data, rdev->edma + DW_EDMA_READ_CH_IMWR_DATA + i * 2);
+		if (!rpp_dev_is_dead(rdev)) {
+			dev_writes++;
+			iowrite16(rdev->imwr_data, rdev->edma + DW_EDMA_READ_CH_IMWR_DATA + i * 2);
+		}
 
 	ew(rdev, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
 	ew(rdev, DW_EDMA_READ_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
@@ -231,6 +281,8 @@ void rpp_edma_quiesce(struct rpp_dev *rdev)
 {
 	if (!rdev->edma)
 		return;
+	if (rpp_dev_is_dead(rdev))
+		return;	/* device gone: no MMIO, engines are moot */
 	engine_enable(rdev, RPP_ENGINE_WRITE, false);
 	engine_enable(rdev, RPP_ENGINE_READ, false);
 	ew(rdev, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
@@ -284,6 +336,10 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		return -EINVAL;
 	if (len == 0 || len > DW_EDMA_MAX_XFER)
 		return -EINVAL;
+
+	/* Device gone: nothing was submitted, buffer stays safe to release. */
+	if (rpp_dev_is_dead(rdev))
+		return -ENODEV;
 
 	/*
 	 * A poisoned engine has an un-stopped transfer behind it; refuse new

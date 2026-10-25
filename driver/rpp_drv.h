@@ -211,6 +211,16 @@ struct rpp_dev {
 	spinlock_t quarantine_lock;
 	struct list_head quarantine;
 
+	/*
+	 * Device-dead latch (P2). Set the first time a register reads all-ones
+	 * (the endpoint has dropped off the bus). Independent of engine_poisoned
+	 * and the quarantine list: it never clears either. Once set, every MMIO
+	 * helper is a no-op (writes) or returns an explicit non-all-ones sentinel
+	 * (reads), and every hardware-touching ioctl returns -ENODEV. Nothing
+	 * in-tree clears it; that needs a reset path that does not exist yet.
+	 */
+	bool device_dead;
+
 	/* MPU / firmware */
 	u32 ready_flags;		/* devext+0xf78 */
 	bool fw_loaded;
@@ -309,13 +319,36 @@ int rpp_cdev_register(struct rpp_dev *rdev);
 void rpp_cdev_unregister(struct rpp_dev *rdev);
 void rpp_dev_put(struct rpp_dev *rdev);
 
+/*
+ * P2 device-dead latch. RPP_REG_DEAD is the explicit sentinel the read helpers
+ * return once the device is gone: it is 0, never 0xffffffff, so a caller can
+ * never mistake it for a live all-ones register value. rpp_mark_dead() sets the
+ * latch (idempotent); rpp_dev_is_dead() tests it.
+ */
+#define RPP_REG_DEAD	0u
+void rpp_mark_dead(struct rpp_dev *rdev, const char *who);
+
+static inline bool rpp_dev_is_dead(struct rpp_dev *rdev)
+{
+	return READ_ONCE(rdev->device_dead);
+}
+
 static inline u32 rpp_dbi_read(struct rpp_dev *rdev, u32 off)
 {
-	return ioread32(rdev->dbi + off);
+	u32 v;
+
+	if (rpp_dev_is_dead(rdev))
+		return RPP_REG_DEAD;
+	v = ioread32(rdev->dbi + off);
+	if (v == 0xffffffff)
+		rpp_mark_dead(rdev, "dbi");
+	return v;
 }
 
 static inline void rpp_dbi_write(struct rpp_dev *rdev, u32 off, u32 val)
 {
+	if (rpp_dev_is_dead(rdev))
+		return;
 	iowrite32(val, rdev->dbi + off);
 }
 
