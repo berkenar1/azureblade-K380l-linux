@@ -538,6 +538,18 @@ Key points for the Linux port:
   only if throughput needs it.
 - Every transfer is still bounded by the §11 single-block eDMA primitive
   (≤ 64 MiB, SAR/DAR direct, doorbell), so no linked-list is needed for this path.
+- **Linux ABI self-identifier (`struct rpp_dma_xfer`).** The Linux descriptor is
+  0x40 bytes with the Windows field offsets, but an earlier in-development Linux
+  layout (git `157f8da` and before) had the *same* 0x40 size and the *same*
+  ioctl numbers (`0x0f/0x10/0x17/0x18`) while placing `dev_addr` at `+0x18` and
+  `mem_size` at `+0x24`. Since `_IOW()` encodes only the struct size, the two
+  are indistinguishable by command value, so a stale request could have its
+  `dev_addr` read as `mem_size`. The `+0x0c` word (old layout: zero reserved)
+  is now a required `abi` self-identifier (`RPP_DMA_ABI = 0x52504132`); the
+  shared validator `rpp_xfer_check()` rejects any request lacking it with
+  `-EINVAL` before pinning/mapping/doorbell. This is an explicit handshake, not
+  field-value sniffing. This ABI tag is Linux-internal and has no Windows
+  counterpart.
 
 ## 15. eDMA register base + interrupt facts (RppInitializeDMA, FUN_140023508)
 
@@ -652,7 +664,7 @@ further MMIO. These are terminal containment states, not crash recovery.
 | `sim` | `bool` | `0` | Exposes a simulated software card (`faux_device`) without touching hardware. Bypasses PCIe probe and implements memory copies via DDR/MPU RAM buffers. |
 | `stage` | `uint` | `2` | Bring-up bisection depth: `0` = map BARs + read-only check; `1` = + eDMA/iATU init; `2` = + firmware load (full bring-up). Logs each step with `KERN_EMERG`. |
 | `mpu_cmds` | `uint` | `0` | Enables MPU mailbox commands: `bit 0` = power state (`0xabcd4405`), `bit 1` = frequency (`0xabcd4406`). Kept `0` by default: on 2026-10-24 a run that sent these commands ended in a host freeze / unplanned reboot (no MCE, AER, or panic evidence was retained), so the path stays opt-in until root-caused. |
-| `msi_vecs` | `uint` | `1` | Number of MSI interrupt vectors requested (`1` = eDMA only; `16` = eDMA + vector 1 MPU messages + vector 10 MPU notifications). |
+| `msi_vecs` | `uint` | `1` | Number of MSI interrupt vectors **requested** (`1` = eDMA only; `16` = eDMA + vector 1 MPU messages + vector 10 MPU notifications). This is the request ceiling only: `pci_alloc_irq_vectors()` may return fewer, and handlers for vectors 1/10 are wired only if that many are actually allocated. A requested count is not an allocated or exercised vector; whether vectors 1/10 ever fire on this board is unverified. |
 | `workmode` | `uint` | `0xffffffff` | WorkingModeConfig override (values 0–3 override the config record's low nibble, mirroring Windows registry `HKLM\...\Rpp\Parameters\WorkingModeConfig`). |
 
 ### 16.2 Memory & BAR Mapping ABI
@@ -697,3 +709,19 @@ current driver. No in-tree path clears them or drains quarantine.
 - **Recovery is not implemented.** A future reset path must prove that
   outstanding DMA can no longer access retained memory before quarantine can be
   drained.
+
+- **The 2026-10-24 power/mailbox host freeze is unresolved.** A run with
+  `mpu_cmds` set ended in a host freeze/reboot after power-mailbox operations.
+  No MCE, AER, or kernel panic evidence was retained, so the mechanism is
+  *unproven* — it is not classified as an MCE, a PCIe bus-lockup, or any
+  specific fault. P1/P2 add containment (quarantine + device-dead latch) but do
+  **not** claim to fix or explain this freeze; the mailbox path stays opt-in.
+
+- **The frequency `-EPERM` in the audited run was a software gate, not a
+  firmware frequency failure.** `send_freq()` returns `-EPERM` immediately when
+  `!(mpu_cmds & CMD_FREQ)`, before any mailbox word is written. Note the power
+  bracket in `rpp_mpu_set_freq()` (`set_power_locked(0)` … `set_power_locked(saved)`)
+  still issues its power mailbox sends around that denied freq send, because the
+  frequency gate lives inside `send_freq()`, not around the bracket. A logged
+  `-EPERM` on freq therefore says nothing about how the firmware would respond
+  to a frequency change.
