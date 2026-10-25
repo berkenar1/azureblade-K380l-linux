@@ -275,6 +275,8 @@ static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	mutex_init(&rdev->mpu_lock);
 	spin_lock_init(&rdev->msg_lock);
 	spin_lock_init(&rdev->ev_lock);
+	spin_lock_init(&rdev->quarantine_lock);
+	INIT_LIST_HEAD(&rdev->quarantine);
 	INIT_KFIFO(rdev->msgs);
 	INIT_LIST_HEAD(&rdev->ev_files);
 	rdev->pdev = pci_dev_get(pdev);
@@ -353,6 +355,14 @@ void rpp_dev_free(struct kref *ref)
 {
 	struct rpp_dev *rdev = container_of(ref, struct rpp_dev, ref);
 
+	/*
+	 * Quarantined transfers each hold a kref, so a non-empty list means a
+	 * refcount is still outstanding and we cannot be here. If that invariant
+	 * ever breaks, warn and still refuse to free the pinned pages / coherent
+	 * buffers / mappings they own (leak) rather than risk freeing memory a
+	 * live DMA may touch. P3 adds the reset-gated drain.
+	 */
+	WARN_ON(!list_empty(&rdev->quarantine));
 	if (rdev->id >= 0)
 		ida_free(&rpp_ida, rdev->id);
 	if (rdev->pdev)

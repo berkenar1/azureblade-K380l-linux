@@ -514,6 +514,7 @@ long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir)
 	unsigned int npages, i;
 	u64 dev, host;
 	int pinned, ret;
+	bool safe = true;	/* set false if any segment's DMA stop is unproven */
 
 	if (copy_from_user(&x, uarg, sizeof(x)))
 		return -EFAULT;
@@ -546,15 +547,30 @@ long rpp_ioctl_dma_zc(struct rpp_dev *rdev, void __user *uarg, int dir)
 	for_each_sgtable_dma_sg(&sgt, sg, i) {
 		dma_addr_t h = sg_dma_address(sg);
 		u32 len = sg_dma_len(sg);
+		bool seg_safe;
 
 		ret = dir == RPP_XFER_WRITE ?
-		      rpp_edma_xfer(rdev, engine, 0, h, dev, len, 100000) :
-		      rpp_edma_xfer(rdev, engine, 0, dev, h, len, 100000);
+		      rpp_edma_xfer(rdev, engine, 0, h, dev, len, 100000, &seg_safe) :
+		      rpp_edma_xfer(rdev, engine, 0, dev, h, len, 100000, &seg_safe);
+		if (!seg_safe)
+			safe = false;	/* sticky: one unprovable segment taints all */
 		if (ret)
 			break;
 		dev += len;
 	}
 	mutex_unlock(&rdev->xfer_lock[engine]);
+
+	if (!safe) {
+		/*
+		 * Hardware may still reach these pages: do not unmap, free the
+		 * SG table, or unpin. Hand the whole set to quarantine, which
+		 * pins rdev so the pages and mapping outlive this fd. The pages
+		 * are not marked dirty (completion was not proven).
+		 */
+		rpp_quarantine_pages(rdev, pages, pinned, &sgt, ddir);
+		return ret ? ret : -EIO;
+	}
+
 	dma_unmap_sgtable(rdev->dev, &sgt, ddir, 0);
 	if (!ret)
 		rpp_events_fire(rdev, RPP_EVENT_DMA_DONE);

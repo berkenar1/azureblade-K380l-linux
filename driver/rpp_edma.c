@@ -20,6 +20,118 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
+#include <linux/slab.h>
+#include <linux/mm.h>
+#include <linux/moduleparam.h>
+
+/*
+ * Test-only fault injection (sim builds). Arm via
+ * /sys/module/rpp/parameters/sim_fault before a transfer:
+ *   1 = next sim transfer reports an engine-level unprovable stop
+ *   2 = next sim transfer reports device-gone (all-ones, both engines)
+ * One-shot: cleared to 0 when it fires. Ignored on real hardware.
+ */
+static uint sim_fault;
+module_param(sim_fault, uint, 0644);
+MODULE_PARM_DESC(sim_fault, "test only: 1=engine stall, 2=device gone on next sim DMA");
+
+/* Observable: number of entries ever added to any rdev quarantine list. */
+static unsigned int quar_count;
+module_param(quar_count, uint, 0444);
+MODULE_PARM_DESC(quar_count, "read-only: quarantined DMA buffers (DMA stop unproven)");
+
+/*
+ * P1 DMA recovery. When a transfer cannot be proven to have stopped, the
+ * caller's buffer/pages must not be returned to any allocator (the engine may
+ * still DMA into them). Instead the resources are moved here and the owning
+ * rdev is pinned (kref) so nothing underneath is freed. Nothing in-tree ever
+ * drains this list or clears engine_poisoned[]: that requires a reset with
+ * proven hardware-stop semantics, which does not exist yet.
+ */
+enum rpp_quar_kind { RPP_QUAR_COHERENT, RPP_QUAR_PAGES };
+
+struct rpp_quar {
+	struct list_head node;
+	enum rpp_quar_kind kind;
+	/* COHERENT */
+	void *cpu;
+	dma_addr_t bus;
+	size_t len;
+	/* PAGES */
+	struct page **pages;
+	unsigned int npages;
+	struct sg_table sgt;
+	enum dma_data_direction dir;
+};
+
+static void rpp_quar_add(struct rpp_dev *rdev, struct rpp_quar *q)
+{
+	kref_get(&rdev->ref);		/* keep rdev + everything under it alive */
+	spin_lock(&rdev->quarantine_lock);
+	list_add_tail(&q->node, &rdev->quarantine);
+	quar_count++;
+	spin_unlock(&rdev->quarantine_lock);
+}
+
+void rpp_quarantine_coherent(struct rpp_dev *rdev, void *cpu, dma_addr_t bus, size_t len)
+{
+	struct rpp_quar *q = kzalloc(sizeof(*q), GFP_KERNEL);
+
+	if (!q) {
+		/* last resort: leak the buffer rather than free it under live DMA */
+		dev_err(rdev->dev, "quarantine alloc failed; leaking %zu B coherent buffer\n", len);
+		return;
+	}
+	q->kind = RPP_QUAR_COHERENT;
+	q->cpu = cpu;
+	q->bus = bus;
+	q->len = len;
+	rpp_quar_add(rdev, q);
+	dev_warn(rdev->dev, "quarantined %zu B coherent buffer (DMA stop unproven)\n", len);
+}
+
+void rpp_quarantine_pages(struct rpp_dev *rdev, struct page **pages, unsigned int npages,
+			  struct sg_table *sgt, enum dma_data_direction dir)
+{
+	struct rpp_quar *q = kzalloc(sizeof(*q), GFP_KERNEL);
+
+	if (!q) {
+		/* leak pages pinned + mapping intact rather than risk a UAF DMA */
+		dev_err(rdev->dev, "quarantine alloc failed; leaking %u pinned pages\n", npages);
+		return;
+	}
+	q->kind = RPP_QUAR_PAGES;
+	q->pages = pages;
+	q->npages = npages;
+	q->sgt = *sgt;			/* scatterlist memory retained, not freed */
+	q->dir = dir;
+	rpp_quar_add(rdev, q);
+	dev_warn(rdev->dev, "quarantined %u pinned pages + mapping (DMA stop unproven)\n", npages);
+}
+
+/*
+ * A transfer could not be proven stopped. Record *safe=false so the caller
+ * quarantines instead of freeing, and poison the affected engine(s). An
+ * all-ones read (RPP_STOP_BOTH) means the device is unreachable: poison both
+ * engines, since the shared ch0 mailbox and the other engine cannot be trusted
+ * either. This does not assert the transfer stopped; it records that it cannot
+ * be shown to have stopped.
+ */
+static void rpp_edma_mark_unstopped(struct rpp_dev *rdev, int engine,
+				    enum rpp_stop how, bool *safe, int ch)
+{
+	if (safe)
+		*safe = false;
+	if (how == RPP_STOP_BOTH) {
+		rdev->engine_poisoned[RPP_ENGINE_WRITE] = true;
+		rdev->engine_poisoned[RPP_ENGINE_READ] = true;
+		dev_err(rdev->dev, "eDMA ch%d: device unreachable, both engines poisoned\n", ch);
+	} else if (engine >= 0 && engine < 2) {
+		rdev->engine_poisoned[engine] = true;
+		dev_err(rdev->dev, "eDMA %s ch%d poisoned (stop unproven)\n",
+			engine ? "rd" : "wr", ch);
+	}
+}
 
 static inline void ew(struct rpp_dev *rdev, u32 reg, u32 v)
 {
@@ -149,7 +261,7 @@ irqreturn_t rpp_edma_irq(int irq, void *data)
  * Windows event wait.
  */
 int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
-		  u32 len, u32 timeout)
+		  u32 len, u32 timeout, bool *safe)
 {
 	u32 stat_reg = eng_reg(engine, DW_EDMA_WRITE_INT_STATUS, DW_EDMA_READ_INT_STATUS);
 	u32 clr_reg = eng_reg(engine, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_READ_INT_CLEAR);
@@ -157,12 +269,41 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 	u32 done = BIT(ch), abort = BIT(16 + ch), st, v;
 	int ret;
 
+	/*
+	 * *safe tells the caller whether its buffer/pages may be released. It
+	 * is true only after we observe a valid, readable CONTROL1 showing the
+	 * channel left running/halted, OR when nothing was ever submitted to the
+	 * hardware (sim, early argument errors, poisoned engine). It is false
+	 * whenever the device may still be touching the buffer; the caller then
+	 * quarantines instead of freeing. An all-ones read never sets it true.
+	 */
+	if (safe)
+		*safe = true;
+
 	if (ch >= (engine == RPP_ENGINE_WRITE ? rdev->num_wr_chans : rdev->num_rd_chans))
 		return -EINVAL;
 	if (len == 0 || len > DW_EDMA_MAX_XFER)
 		return -EINVAL;
-	if (rdev->sim)
+
+	/*
+	 * A poisoned engine has an un-stopped transfer behind it; refuse new
+	 * work before touching any register (P1, no clear path exists).
+	 */
+	if (engine >= 0 && engine < 2 && rdev->engine_poisoned[engine]) {
+		dev_err(rdev->dev, "eDMA %s engine poisoned, refusing submit\n",
+			engine ? "rd" : "wr");
+		return -EIO;
+	}
+	if (rdev->sim) {
+		if (sim_fault) {
+			enum rpp_stop how = sim_fault == 2 ? RPP_STOP_BOTH : RPP_STOP_ENGINE;
+
+			sim_fault = 0;	/* one-shot */
+			rpp_edma_mark_unstopped(rdev, engine, how, safe, ch);
+			return how == RPP_STOP_BOTH ? -EIO : -ETIMEDOUT;
+		}
 		return rpp_sim_xfer(rdev, engine, sar, dar, len);
+	}
 
 	/* FUN_14000f3a0: wait for the channel to leave running/halted (99999 x 10 us) */
 	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
@@ -170,7 +311,7 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 	if (ret) {
 		dev_err(rdev->dev, "eDMA %s ch%d stuck busy (CONTROL1 %#x)\n",
 			engine ? "rd" : "wr", ch, v);
-		return -EBUSY;
+		return -EBUSY;	/* nothing submitted this call; buffer still safe */
 	}
 
 	ew(rdev, clr_reg, done | abort);
@@ -193,16 +334,24 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 	wmb();
 	ew(rdev, db_reg, ch & 7);	/* FUN_140005ec0, abort bit clear */
 
+	/* From here the engine owns the buffer until we prove otherwise. */
 	ret = readx_poll_timeout(ioread32, rdev->edma + stat_reg, v,
 				 (v & (done | abort)) || v == 0xffffffff, 10, 5000000);
 	if (ret || v == 0xffffffff || (v & abort)) {
+		bool gone = (v == 0xffffffff);
+
 		dev_err(rdev->dev, "eDMA %s ch%d %s (INT_STATUS %#x, CONTROL1 %#x, %#x B %#llx->%#llx)\n",
 			engine ? "rd" : "wr", ch,
-			ret ? "timeout" : v == 0xffffffff ? "device gone" : "abort",
-			v, er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)), len, sar, dar);
-		/* FUN_140005ec0 with abort=1 */
-		ew(rdev, db_reg, BIT(31) | (ch & 7));
-		ew(rdev, clr_reg, done | abort);
+			ret ? "timeout" : gone ? "device gone" : "abort",
+			v, gone ? 0xffffffff : er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)),
+			len, sar, dar);
+		if (!gone) {
+			/* FUN_140005ec0 with abort=1: request stop, then confirm */
+			ew(rdev, db_reg, BIT(31) | (ch & 7));
+			ew(rdev, clr_reg, done | abort);
+		}
+		rpp_edma_mark_unstopped(rdev, engine, gone ? RPP_STOP_BOTH : RPP_STOP_ENGINE,
+					safe, ch);
 		return ret ? -ETIMEDOUT : -EIO;
 	}
 	ew(rdev, clr_reg, done | abort);
@@ -214,8 +363,17 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		st = (v >> 5) & 3;
 		dev_err(rdev->dev, "eDMA %s ch%d done but status %u\n",
 			engine ? "rd" : "wr", ch, st);
+		if (v == 0xffffffff) {
+			rpp_edma_mark_unstopped(rdev, engine, RPP_STOP_BOTH, safe, ch);
+			return -EIO;
+		}
+		/* done-but-busy: request abort, then poison without claiming stop */
+		ew(rdev, db_reg, BIT(31) | (ch & 7));
+		ew(rdev, clr_reg, done | abort);
+		rpp_edma_mark_unstopped(rdev, engine, RPP_STOP_ENGINE, safe, ch);
 		return -ETIMEDOUT;
 	}
+	/* valid, readable CONTROL1 observed not-busy: buffer release is safe */
 	return 0;
 }
 
@@ -232,6 +390,7 @@ static int mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 	int engine = dir == RPP_XFER_WRITE ? RPP_ENGINE_READ : RPP_ENGINE_WRITE;
 	dma_addr_t bus;
 	void *bounce;
+	bool safe;
 	int ret;
 
 	if (!buf || !len || len > DW_EDMA_MAX_XFER)
@@ -249,16 +408,19 @@ static int mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 		lockdep_assert_held(&rdev->xfer_lock[engine]);
 	if (dir == RPP_XFER_WRITE) {
 		memcpy(bounce, buf, len);
-		ret = rpp_edma_xfer(rdev, engine, 0, bus, dev_addr, len, timeout);
+		ret = rpp_edma_xfer(rdev, engine, 0, bus, dev_addr, len, timeout, &safe);
 	} else {
-		ret = rpp_edma_xfer(rdev, engine, 0, dev_addr, bus, len, timeout);
+		ret = rpp_edma_xfer(rdev, engine, 0, dev_addr, bus, len, timeout, &safe);
 		if (!ret)
 			memcpy(buf, bounce, len);
 	}
 	if (lock)
 		mutex_unlock(&rdev->xfer_lock[engine]);
 
-	dma_free_coherent(rdev->dev, len, bounce, bus);
+	if (safe)
+		dma_free_coherent(rdev->dev, len, bounce, bus);
+	else
+		rpp_quarantine_coherent(rdev, bounce, bus, len);
 	return ret;
 }
 

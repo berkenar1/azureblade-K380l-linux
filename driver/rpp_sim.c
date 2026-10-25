@@ -112,6 +112,8 @@ int rpp_sim_init(void)
 	mutex_init(&rdev->mpu_lock);
 	spin_lock_init(&rdev->msg_lock);
 	spin_lock_init(&rdev->ev_lock);
+	spin_lock_init(&rdev->quarantine_lock);
+	INIT_LIST_HEAD(&rdev->quarantine);
 	INIT_KFIFO(rdev->msgs);
 	INIT_LIST_HEAD(&rdev->ev_files);
 	rdev->sim = true;

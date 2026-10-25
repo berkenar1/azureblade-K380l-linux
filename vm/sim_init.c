@@ -16,7 +16,16 @@ static int run(const char *bin, const char *env)
 	pid_t p = fork();
 
 	if (!p) {
-		if (env) putenv((char *)env);
+		/* env is a space-separated list of KEY=VAL assignments */
+		if (env) {
+			char buf[128], *tok, *save;
+
+			strncpy(buf, env, sizeof(buf) - 1);
+			buf[sizeof(buf) - 1] = 0;
+			for (tok = strtok_r(buf, " ", &save); tok;
+			     tok = strtok_r(NULL, " ", &save))
+				putenv(strdup(tok));
+		}
 		execl(bin, bin, NULL);
 		_exit(127);
 	}
@@ -35,9 +44,9 @@ static int load(const char *params)
 
 int main(void)
 {
-	static const struct { const char *params, *env, *tag; } rounds[] = {
-		{ "sim=1",            "RPP_EXPECT_MSGS=3", "mailbox off" },
-		{ "sim=1 mpu_cmds=3", "RPP_MBOX=1",  "mailbox on" },
+	static const struct { const char *params, *env, *tag; int recovery; } rounds[] = {
+		{ "sim=1",            "RPP_EXPECT_MSGS=3", "mailbox off", 0 },
+		{ "sim=1 mpu_cmds=3", "RPP_MBOX=1 RPP_RECOVERY=1",  "mailbox on", 1 },
 	};
 	int i, rc;
 
@@ -48,10 +57,24 @@ int main(void)
 		printf("[sim] ===== round %d: %s =====\n", i, rounds[i].tag);
 		if (load(rounds[i].params))
 			continue;
-		rc = run("/rpp_ioctl_test", rounds[i].env);
-		printf("[sim] rpp_ioctl_test rc=%d (%s)\n", rc, rounds[i].tag);
-		rc = run("/rpp_test", NULL);
-		printf("[sim] rpp_test rc=%d (%s)\n", rc, rounds[i].tag);
+		if (rounds[i].recovery) {
+			/*
+			 * This round's rpp_ioctl_test ends with the P1 recovery
+			 * cases, which poison the engines (no clear path), so run
+			 * rpp_test first and rpp_ioctl_test last.
+			 */
+			rc = run("/rpp_test", NULL);
+			printf("[sim] rpp_test rc=%d (%s)\n", rc, rounds[i].tag);
+			rc = run("/rpp_ioctl_test", rounds[i].env);
+			printf("[sim] rpp_ioctl_test rc=%d (%s)\n", rc, rounds[i].tag);
+		} else {
+			/* rpp_ioctl_test first so it sees the ISR-queued messages
+			 * before rpp_test drains them; recovery is skipped here. */
+			rc = run("/rpp_ioctl_test", rounds[i].env);
+			printf("[sim] rpp_ioctl_test rc=%d (%s)\n", rc, rounds[i].tag);
+			rc = run("/rpp_test", NULL);
+			printf("[sim] rpp_test rc=%d (%s)\n", rc, rounds[i].tag);
+		}
 		if (syscall(SYS_delete_module, "rpp", O_NONBLOCK))
 			perror("[sim] delete_module");
 		else

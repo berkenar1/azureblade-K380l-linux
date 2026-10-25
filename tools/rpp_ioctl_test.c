@@ -69,6 +69,48 @@ static long long vmstat(const char *key)
 	return r;
 }
 
+/* module parameters under /sys/module/rpp/parameters (sim builds expose these) */
+static long long modparam(const char *name)
+{
+	char path[96];
+	long long v = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/sys/module/rpp/parameters/%s", name);
+	f = fopen(path, "r");
+	if (f) {
+		if (fscanf(f, "%lld", &v) != 1)
+			v = -1;
+		fclose(f);
+	}
+	return v;
+}
+
+static int modparam_set(const char *name, unsigned v)
+{
+	char path[96];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/sys/module/rpp/parameters/%s", name);
+	f = fopen(path, "w");
+	if (!f)
+		return -1;
+	fprintf(f, "%u", v);
+	return fclose(f);
+}
+
+static int is_sim(void)
+{
+	char buf[8] = "";
+	FILE *f = fopen("/sys/module/rpp/parameters/sim", "r");
+
+	if (!f)
+		return 0;
+	if (!fgets(buf, sizeof(buf), f)) { /* ignore */ }
+	fclose(f);
+	return buf[0] == 'Y' || buf[0] == '1';
+}
+
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "/dev/rpp0";
@@ -343,6 +385,50 @@ int main(int argc, char **argv)
 	CASE("hw_param: unknown subcmd -> EINVAL", hw(99) == ~0ull && errno == EINVAL);
 	/* ---- lifetime ---- */
 	CASE("unknown ioctl -> ENOTTY", ioctl(fd, _IO(RPP_IOCTL_MAGIC, 0x7f)) && errno == ENOTTY);
+
+	/*
+	 * ---- P1 DMA recovery (sim only; must be LAST: poisons engines) ----
+	 * These exercise the unprovable-stop paths that real hardware only hits
+	 * on fault. Engine poison has no clear path by design, so every DMA
+	 * after this will be rejected; keep it at the end of the run.
+	 */
+	if (is_sim() && getenv("RPP_RECOVERY") && modparam("sim_fault") >= 0) {
+		long pg = sysconf(_SC_PAGESIZE);
+		uint8_t *c = aligned_alloc(pg, 64 * pg);
+		long long q0 = modparam("quar_count");
+		long long a0 = vmstat("nr_foll_pin_acquired"), r0 = vmstat("nr_foll_pin_released");
+
+		memset(c, 9, 64 * pg);
+
+		/* engine-level unprovable stop: retain + poison that engine */
+		modparam_set("sim_fault", 1);
+		CASE("recovery: engine-stall fault fails the transfer",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, c, 64 * pg, 0) != 0);
+		CASE("recovery: unprovable stop quarantines resources",
+		     modparam("quar_count") == q0 + 1);
+		CASE("recovery: poisoned engine rejects next submit (-EIO)",
+		     xfer(RPP_IOCTL_DMA_WRITE_ZC, c, pg, 0) && errno == EIO);
+
+		/* pages from the quarantined transfer must NOT have been unpinned */
+		{
+			long long da = vmstat("nr_foll_pin_acquired") - a0;
+			long long dr = vmstat("nr_foll_pin_released") - r0;
+
+			printf("info recovery pins: acquired %lld released %lld (retention expected)\n",
+			       da, dr);
+			CASE("recovery: quarantined pages stay pinned (retained, not freed)",
+			     da > dr);
+		}
+
+		/* all-ones fault poisons BOTH engines: the read engine too */
+		modparam_set("sim_fault", 2);
+		CASE("recovery: device-gone fault fails the transfer",
+		     xfer(RPP_IOCTL_DMA_READ_ZC, c, 64 * pg, 0) != 0);
+		CASE("recovery: device-gone poisons the other engine too (-EIO)",
+		     xfer(RPP_IOCTL_DMA_READ_ZC, c, pg, 0) && errno == EIO);
+
+		free(c);
+	}
 
 	printf("SUMMARY %d passed, %d failed\n", passes, fails);
 	close(fd);

@@ -21,6 +21,8 @@
 #include <linux/kfifo.h>
 #include <linux/spinlock.h>
 #include <linux/list.h>
+#include <linux/scatterlist.h>
+#include <linux/dma-direction.h>
 #include "rpp_uapi.h"
 
 #define RPP_DRV_NAME		"rpp"
@@ -195,6 +197,20 @@ struct rpp_dev {
 	int irq;
 	unsigned long irq_count;
 
+	/*
+	 * DMA recovery (P1). An engine is poisoned when a transfer on it could
+	 * not be proven to have stopped (no valid non-busy CONTROL1 observed,
+	 * or an all-ones read). A poisoned engine rejects new submissions
+	 * before touching registers. The resources of such a transfer are not
+	 * released; they are moved to the quarantine list, which pins the whole
+	 * rdev (kref) so nothing underneath can be freed. Nothing in-tree clears
+	 * poison or drains the quarantine: that needs a reset with proven
+	 * hardware-stop semantics (rpp_reset_known_clear(), not yet defined).
+	 */
+	bool engine_poisoned[2];
+	spinlock_t quarantine_lock;
+	struct list_head quarantine;
+
 	/* MPU / firmware */
 	u32 ready_flags;		/* devext+0xf78 */
 	bool fw_loaded;
@@ -240,8 +256,21 @@ struct rpp_file {
 int rpp_edma_init(struct rpp_dev *rdev);
 void rpp_edma_quiesce(struct rpp_dev *rdev);
 irqreturn_t rpp_edma_irq(int irq, void *data);
+/*
+ * Evidence that a transfer's hardware is no longer touching the buffer.
+ * PROVEN  = a valid (readable, non-all-ones) CONTROL1 was seen leaving
+ *           running/halted, so the caller may release its buffer/pages.
+ * ENGINE  = stop could not be proven on this engine; poison it and retain.
+ * BOTH    = an all-ones read: device unreachable, poison both engines and
+ *           retain. An all-ones read is NOT treated as proof of stop.
+ */
+enum rpp_stop { RPP_STOP_PROVEN, RPP_STOP_ENGINE, RPP_STOP_BOTH };
 int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
-		  u32 len, u32 timeout);
+		  u32 len, u32 timeout, bool *safe);
+/* P1 quarantine: take ownership of resources whose DMA cannot be proven idle */
+void rpp_quarantine_coherent(struct rpp_dev *rdev, void *cpu, dma_addr_t bus, size_t len);
+void rpp_quarantine_pages(struct rpp_dev *rdev, struct page **pages, unsigned int npages,
+			  struct sg_table *sgt, enum dma_data_direction dir);
 int rpp_mpu_xfer(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
 		 int dir, u32 timeout);
 int rpp_mpu_xfer_locked(struct rpp_dev *rdev, u64 dev_addr, void *buf, size_t len,
