@@ -447,11 +447,14 @@ hardcoded `0` the driver shipped with was wrong; the Phase-1 fix is correct.
 All three BARs are 64-bit (each consumes two config slots), which is why Linux
 BAR#0/2/4 line up with the Windows enumeration slots 0/1/2.
 
-### 13.2 MPU is a RISC-V core (RV64IMC + Zicsr, machine mode) — disassembled
+### 13.2 MPU is a RISC-V core (RV32IMC + Zicsr, machine mode) — disassembled
 The `firmware.bin` payload (after the 0x40 blob header) is a 16-byte load
 sub-header — `[0]=code size`, `[4]=0xFCD8`, `[8..F]=0x1010100000` (ICCM dest) —
-followed at payload+0x10 by RISC-V machine code. Disassembled (`llvm-mc
---triple=riscv64 --mattr=+m,+a,+f,+d,+c`), the entry is a textbook crt0 boot stub:
+followed at payload+0x10 (file offset `0x50`) by RISC-V machine code.
+Disassembled as **RV32IMC + Zicsr** (`llvm-objdump --mattr=+m,+c,+zicsr` on an
+ELF32 wrapper at VMA `0x100000`), the entry is a textbook crt0 boot stub:
+*(Note: an earlier RV64 disassembly misdecoded 16-bit RV32C `c.jal` instructions
+as `c.addiw`; 32-bit `sw`/`lw` stack frames and 32-bit pointers confirm RV32IMC.)*
 
 ```
 lui  a0,0x26 ; li a1,0xFF ; sw a1,0(a0) ; sw a1,4(a0)   ; mark 0xFF @ 0x26000
@@ -578,11 +581,18 @@ Other facts from this function:
   write `0xf000f` to eDMA base `+0x58` (`WRITE_INT_CLEAR`) and `+0xac`
   (`READ_INT_CLEAR`). `0xf000f` = done bits[3:0] + abort bits[16:19], 4 channels.
   With INT_STATUS at `+0x4C`/`+0xA0` (§6) this is enough for a safe ISR ack.
-- **MSI**: reads the PCIe MSI capability (cfg offset `0x78`), derives the enabled
-  message count, and programs multi-message address masks at devext `+0xd50`
-  (read engine) / `+0xd58` (write engine) with values `0x80/0xfe000000` …
-  `0x1000/0xfff00000` for 1..32 messages. This is the IMWR→MSI target setup a
-  full Phase 4 needs.
+- **PCIe MPS/MRRS**: reads PCIe Device Control (`PCI_EXP_DEVCTL`, cfg offset `0x78`,
+  since PCIe cap starts at `0x70`): bits `[7:5]` decode Max Payload Size into devext
+  `+0xd58/+0xd5c` (`0x80/0xfe000000` … `0x1000/0xfff00000` for 128 B..4096 B) and
+  bits `[14:12]` decode Max Read Request Size into devext `+0xd50/+0xd54`.
+- **MPU interrupt enable (`rpp_mpu_isr_enable`, `FUN_14000f004`)**: in
+  `D0EntryPostInterruptsEnabled` (`FUN_1400050d8`), immediately after firmware boot
+  succeeds, Windows reads `cmd_base + 0x64` (`0x1010040064`, or `BAR0 + 0x64` when
+  `cfg_version < 3` / `cmd_base == 0xfffffffe`), sets `(val & 0x3fff) | 0xabcd4000`,
+  and writes it back. Gated in Linux by `mpu_cmds` bit 2 (`CMD_ISR_EN`).
+- **PVT notifications (`RppMpuDpc`, `FUN_14000ae90` + `FUN_14000edb8`)**: MSI vector
+  10 signals thermal (>97 °C, type 1) / undervoltage (<720 mV, type 2) / critical
+  (type 3) alerts, read from `BAR0 + 0x60 / 0x70 / 0x18` on legacy/BAR-mapped configs.
 - **DMA bookkeeping**: max single transfer = min(BAR0 len, `0x04000000`) = 64 MiB;
   a 0x10000-byte (64 KiB) scratch window at BAR0 `+0x10000` (devext `+0x8f8`).
 
@@ -719,9 +729,253 @@ current driver. No in-tree path clears them or drains quarantine.
 
 - **The frequency `-EPERM` in the audited run was a software gate, not a
   firmware frequency failure.** `send_freq()` returns `-EPERM` immediately when
-  `!(mpu_cmds & CMD_FREQ)`, before any mailbox word is written. Note the power
-  bracket in `rpp_mpu_set_freq()` (`set_power_locked(0)` … `set_power_locked(saved)`)
-  still issues its power mailbox sends around that denied freq send, because the
-  frequency gate lives inside `send_freq()`, not around the bracket. A logged
-  `-EPERM` on freq therefore says nothing about how the firmware would respond
-  to a frequency change.
+  `!(mpu_cmds & CMD_FREQ)`, before any mailbox word is written. Note `rpp_mpu_set_freq()`
+  now checks `cfg_version < 3` and `!(mpu_cmds & CMD_FREQ)` before the power
+  bracket (`set_power_locked(0)` … `set_power_locked(saved)`).
+
+## 19. Firmware Reverse Engineering (RV32IMC) & Hardware Command Queues
+
+Disassembling the `0xfcd8`-byte ICCM payload (`firmware.bin` offset `0x50`) as
+**RV32IMC + Zicsr** at VMA `0x100000` establishes:
+
+- **Address map**: Every 32-bit MPU local address `X` maps to host 40-bit
+  device address `0x1010000000 + X`.
+  - `0x00100000..0x0010fc6c`: ICCM `.text`/`.rodata` (`mtvec` @ `0x100100`, `main()` @ `0x10d646`).
+  - `0x00180000..0x0018fffc`: 64 KiB DCCM SRAM (`.data` `0x180000..0x18006c`, `gp = 0x180800`, `sp = 0x18ffe0`, `mpu_ctx` @ `0x180150`).
+  - `0x00020000` / `0x00021000` / `0x00022000` / `0x00023000` / `0x00024000`: CRG/clock-gating (`0x20000`), PLL/DVFS (`0x21000`), Host MSI Vector 10 trigger (`0x22100..0x22108`), Synopsys DW APB Watchdog (`0x2300c`, restart magic `0x76`), Synopsys DW APB Timers (`0x24000`, stride `0x14`), boot progress (`0x26000`).
+- **Hardware bring-up sequence (`0x10be08`)** — logs progress bitmask to `0x4ffd4` (`RPP_DEV_MPU_ERR`):
+  - `bit 13` (`0x2000`, `0x10b22c`): early init; `bit 0` (`0x10aa28`): config/clocks; `bit 3` (`0x10b34a`): PMIC/rails; `bit 1` (`0x10b050`): PLLs; `bit 4` (`0x10b65e`): 4-channel LPDDR controller + PHY init (`0x020c0000/0x020e0000/0x02100000/0x02120000` ctrl + `0x020d0000/0x020f0000/0x02110000/0x02130000` PHY, default 933 MHz = LPDDR4X-3733); `bit 5` (`0x10b866`): NPU scheduler (`0x02080300`) + clock/PVT (`0x03000000`); `bit 6` (`0x10b9ae`): final init.
+- **`config.bin` 0x40-byte record (`0x101004fd00` → `mpu_ctx+0x1a0`, parsed by `0x10a7fa`)**:
+  - `+0x00`: `0x0038cafc` (magic `0xcafc`, len `0x38`; EEPROM header @ `mpu_ctx+0x160` checked for `0xcafd`).
+  - `+0x18..+0x24`: 4 working-mode frequency/voltage profiles (`mode 0..3`, selected by `(config+0x28) & 0xf`, e.g. `0x30c` = 780 MHz, `0x2ee` = 750 MHz).
+  - `+0x28`: `0x00070000` (`chip_id = 7`, `workmode = 0`); `+0x2c`: `0x20250414` (build date 2025-04-14); `+0x30`: `0x00010004` (`version = 4`); `+0x34`: `0x00040000` (`cmd_base = 0x40000`).
+- **Role of the MPU**: Board management, power/clock gating, PVT monitoring,
+  watchdog, PCIe LTSSM link monitor (`0x020b00c0`, L0 = `0x11`), and NPU
+  queue hang monitor (`0x10a270..0x10a39e`). It does **not** parse or dispatch
+  compute descriptors.
+- **10 Hardware Command Queues in BAR2 (`0x02080000` = `BAR2 + 0x80000`)**:
+  - `0x02080030 + i*4` (`i = 0..9`): Queue `i` Read / Head Pointer.
+  - `0x02080060 + i*4` (`i = 0..9`): Queue `i` Write / Tail Pointer.
+  - `0x020800f4`: 10-bit Queue Idle Mask (`bit i == 0` active, `1` idle).
+  - `0x02080168` / `0x0208016c` / `0x02080170`: Host MSI Vector 1 completion ACK / status / BAR0 payload offset.
+  - `0x02080300`: Scheduler control/mode.
+- **MPU Mailbox Protocol (`cmd_base + 0x90`, dispatcher `0x10a42c`, jump table `0x10f9bc`)**:
+  - Header word: `bits[31:16] = 0xabcd`, `bits[15:14] != 0`, `bits[13:8] = payload_len (0..63)`, `bits[7:0] = opcode (1..6)`; tail `0x89abcdef` at `cmd_base + 0x94 + payload_len`.
+  - Opcodes: `1` (`0x109f3e`, 25-entry config sub-dispatcher `0x10f958`), `2`/`4` (`0x109ff6`/`0x10a08a`, I2C/PMIC/EEPROM read `0x108508` & write `0x10884e`), `3` (`0x10a5c0`, soft-reset), `5` (`0x10a11a`, `0xabcd4405` power state, ack @ `+0x34`), `6` (`0x10a154` → `0x10d018`, `0xabcd4406` DVFS/freq/work mode — bit 1 toggles CRG `0x20030` clock gates, bit 3 runs `0x10cf58` PLL/VDD DVFS, ack @ `+0x38`; silently dropped when `mpu_ctx+0x210 == 1`).
+
+---
+
+## 20. NPU Hardware Scheduler Queues, `sche_desc` ABI, and `dNPULibrary.dll`
+
+Reverse-engineered from `dNPULibrary.dll` (4.4 MB, AzurEngine RPP userspace
+runtime & LLM graph executor, extracted from `Lenovo_AI_Now_installer.exe`
+embedded 7z archive at offset `0xe4d8e8`) and cross-checked against `firmware.bin`
+(`0x10a270..0x10a39e`).
+
+### 20.1 Userspace IOCTL Parity (`osal_ioctl.c` ↔ `driver/rpp_uapi.h`)
+
+`dNPULibrary.dll` contains 12 `DeviceIoControl` wrappers (`0x18024e6e0`–`0x18024ec10`)
+that map 1-for-1 onto the Linux `/dev/rppN` IOCTLs already implemented in
+`driver/rpp_uapi.h` — there are no hidden or undocumented kernel IOCTLs:
+
+| Windows IOCTL | Fn | Linux `rpp_uapi.h` | Purpose |
+|---|---|---|---|
+| `0x222400` | `0x900` | `RPP_IOCTL_PING` | Health / ping |
+| `0x222404` | `0x901` | `RPP_IOCTL_MAP_BAR` | Map BAR0/BAR2/BAR4 |
+| `0x222408` | `0x902` | `RPP_IOCTL_GET_HW_PARAM` | Query BDF, BAR sizes, MPU version, caps |
+| `0x22240c` | `0x903` | `RPP_IOCTL_UNMAP_BAR` | Unmap BAR |
+| `0x222428` | `0x90a` | `RPP_IOCTL_REG_EVENT` | Register DMA / MPU completion event |
+| `0x22242c` | `0x90b` | `RPP_IOCTL_UNREG_EVENT` | Unregister event |
+| `0x222438` | `0x90e` | `RPP_IOCTL_GET_MSG` | Pop Vector-1 completion / MPU message |
+| `0x22243c` | `0x90f` | `RPP_IOCTL_DMA_WRITE_ZC` | Zero-copy Host→Device eDMA |
+| `0x222440` | `0x910` | `RPP_IOCTL_DMA_READ_ZC` | Zero-copy Device→Host eDMA |
+| `0x222450` | `0x914` | `RPP_IOCTL_SET_PARAM` | Set power / freq / idle policy |
+| `0x222454` | `0x915` | `RPP_IOCTL_RELEASE` | Release active device reference |
+| `0x222458` | `0x916` | `RPP_IOCTL_ACQUIRE` | Acquire active device reference |
+
+### 20.2 Hardware Scheduler Queue Register Map (`0x10_0208_0000`)
+
+Located at device address `0x10_0208_0000`:
+- **Small BAR** (`BAR2` = 2 MiB, ThinkBook 16p G6): **`BAR2 + 0x80000`**
+- **Normal BAR** (`BAR2` ≥ 128 MiB): **`BAR2 + 0x02080000`**
+
+There are **10 hardware command queues** (`q = 0..9`). Host compute graphs
+submit a master `sche_desc` on **Queue 1**, which in turn programs and kicks
+sub-queues `0..9`.
+
+| Dev Addr | BAR2 (Small) | Name | Description |
+|---|---|---|---|
+| `0x02080000 + q*4` | `0x80000 + q*4` | `Q_HEAD_BASE[q]` | Queue `q` descriptor start / head DDR address |
+| `0x02080030 + q*4` | `0x80030 + q*4` | `Q_CUR_HEAD[q]` | Queue `q` current hardware read pointer |
+| `0x02080060 + q*4` | `0x80060 + q*4` | `Q_TAIL[q]` | Queue `q` descriptor end / tail DDR address |
+| `0x02080090 + q*4` | `0x80090 + q*4` | `Q_START[q]` | Write `1` to arm/start Queue `q` at `Q_HEAD_BASE[q]` |
+| `0x020800c0 + q*4` | `0x800c0 + q*4` | `Q_UPDATE[q]` | Write `1` after advancing `Q_TAIL[q]` to execute `[CUR_HEAD .. TAIL)` |
+| `0x020800f0` | `0x800f0` | `SCHED_CTRL` | Global scheduler control (`[20:0]` queue ring size, `bit 29` = enable; reset `0x00100000`) |
+| `0x020800f4` | `0x800f4` | `Q_IDLE_MASK` | 10-bit idle mask (`bit q == 1` idle, `0` busy; `0x3ff` = all idle) |
+| `0x020800f8`..`0x02080110` | `0x800f8`..`0x80110` | `SCHED_IRQ_STAT` | Scheduler interrupt / status / error registers |
+| `0x02080158` | `0x80158` | `SCHED_SYNC` | Scheduler control / sync |
+| `0x02080168` | `0x80168` | `COMP_ACK` | MSI Vector 1 completion / MPU message ACK |
+| `0x0208016c` | `0x8016c` | `COMP_STATUS` | Vector 1 completion status (`rpp_msg.status`) |
+| `0x02080170` | `0x80170` | `COMP_PAYLOAD_OFF` | BAR0 byte offset of 32-byte payload (`rpp_msg.payload_off`) |
+| `0x02080174` | `0x80174` | `COMP_CTRL` | Completion / IRQ control |
+| `0x02080300` | `0x80300` | `SCHED_CFG0` | Scheduler mode / configuration |
+| `0x02080310` | `0x80310` | `SCHED_CFG1` | Scheduler mode / configuration |
+| `0x02080320 + q*4` | `0x80320 + q*4` | `Q_CFG[q]` | Per-queue configuration / base state (dumped in `graphDumpQueues`) |
+
+### 20.3 Compute Submission Sequence & 192-Byte (`0xC0`) `sche_desc` Format
+
+From `graphExecWithHead` (`0x180227938`) and the descriptor builder (`0x180227fe0`):
+
+1. **Compiled RPP Graph Sections** (loaded into device LPDDR via `RPP_IOCTL_DMA_WRITE_ZC`):
+   - `g_cdma_data_module%03d.bin` — weights / tensor data
+   - `g_cdma_desc_module%03d.bin` — CDMA transfer descriptors
+   - `g_kern_func_module%03d.bin` — NPU kernel microcode
+   - `g_kern_para_module%03d.bin` — NPU kernel parameters
+   - `g_q%02d_sche_desc.bin` — per-sub-queue scheduler descriptors
+2. **192-Byte (`0xC0`) Master `sche_desc` Layout** (3 × 64-byte cache lines,
+   indexed by `ring_base + tid * 0xC0`):
+   - `+0x00` (`u32`): **Header / Start word** = `(graph_id << 8) | 0x01`
+   - `+0x04..+0x1F`: reserved / zero (28 bytes)
+   - `+0x20..+0x9F`: **4 × 32-byte sub-queue kick micro-commands** (`k = 0..3`):
+     - `+0x00`: `0xfff1c105` — 3-register-write command opcode
+     - `+0x04`: `0x00000000`
+     - `+0x08`: `sub_q_head_addr` (DDR start of `g_qXX_sche_desc.bin`)
+     - `+0x0c`: `0x02080000 + q*4` (`Q_HEAD_BASE[q]`)
+     - `+0x10`: `sub_q_tail_addr` (DDR end of `g_qXX_sche_desc.bin`)
+     - `+0x14`: `0x02080060 + q*4` (`Q_TAIL[q]`)
+     - `+0x18`: `0x00000001` (doorbell value)
+     - `+0x1c`: `0x02080090 + q*4` (`Q_DOORBELL[q]`)
+   - `+0xA0` (`u32`): **Completion / End word**:
+     - `(end_id << 8) | 0x22` (end + completion interrupt) when `(flags & 0xe0) == 0`,
+       else `(end_id << 8) | (((flags & 0x80) | 0x08) >> 2)` (`0x02` or `0x22`).
+   - `+0xA4..+0xBF`: padding / zero (28 bytes)
+3. **Two-Step Doorbell Kick on Queue 1** (`graphExecWithHead` @ `0x180227938`–`0x180227ab1`):
+   - **Step A (Arm/reset queue head, when `flags & 0x24 == 0x24`)**:
+     - Write `desc_start` (`ring_base + tid * 0xC0`) to `Q_HEAD_BASE[1]` (`0x02080004`)
+     - Write `desc_start` to `Q_TAIL[1]` (`0x02080064`)
+     - Write `1` to `Q_START[1]` (`0x02080094`)
+   - **Step B (Advance tail & execute, when `flags & 0xC0` and `flags & 0x04`)**:
+     - Read `Q_CUR_HEAD[1]` (`0x02080034`)
+     - Write `desc_end` (`ring_base + (tid + 1) * 0xC0`) to `Q_TAIL[1]` (`0x02080064`)
+     - Write `1` to `Q_UPDATE[1]` (`0x020800c4`)
+   - Wait for completion via `RPP_IOCTL_REG_EVENT` (`RPP_EVENT_MPU_MSG`) + `RPP_IOCTL_GET_MSG`
+     (and/or poll `Q_CUR_HEAD[1]` == `desc_end` and `Q_IDLE_MASK` `0x020800f4`).
+
+### 20.4 `graphDumpQueues` (`0x1802272c0`) Diagnostic Register Ranges
+
+On timeout or debug dump, `dNPULibrary.dll` reads:
+- `0x10_0700_0000` + `0x000..0x13C` (80 dwords — DBI PCI config space; Small BAR: `BAR4 + 0x0`)
+- `0x10_0738_0000` + `0x000..0x1FC` (128 dwords — DW eDMA global regs; Small BAR: `BAR4 + 0x380000`)
+- `0x10_0738_0200, 0x0738_0300, ..., 0x0738_0900` (8 eDMA channel bases)
+- `0x10_0208_0320 + q*4`, `0x10_0208_0060 + q*4`, `0x10_0208_0030 + q*4` (`q = 0..9`)
+- `0x10_0208_00f4` (`& 0x3ff`): **Scheduler Idle Mask** (`0: BUSY, 1: IDLE`, 10 queues)
+- `0x10_0300_4000` (`& 0x3`): **NPU Core Busy Mask** (`1: BUSY, 0: IDLE`, 2 cores) — confirmed from `graphPollWithMS` (`0x18022b1b0`)
+- `0x10_0300_0004` (`& 0xff`): **CDMA Idle Mask** (`0: BUSY, 1:IDLE`, 8 CDMA channels) — confirmed from `graphPollWithMS` (`0x18022b1b0`).
+
+---
+
+## 21. Complete NPU Hardware & Runtime State Machines
+
+Consolidated from `firmware.bin` (RV32IMC), `rpp_drv_win.sys`, `dNPULibrary.dll`
+(`graph_run.c`, `graph_device.c`), and live hardware verification on `1F2E:00C1`.
+
+### 21.1 MPU Bootloader & Firmware Lifecycle
+
+State variable: `RPP_DEV_MAILBOX_STATUS` (`0x10_1004_FFFC`) + `ready_flags`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> ColdReset: PCIe D0 / FLR
+    ColdReset --> BootloaderWait: BL writes 0xFEEB, bl_info @ 0x101004FE00 (magic 0xCAFD)
+    BootloaderWait --> Booting: Host DMAs config.bin + firmware.bin (ICCM 0x1010100000), writes 0xBEEF
+    Booting --> Online: MPU init done (LPDDR 4ch + CRG + WDT), writes 0xABCD (~10-60 ms)
+    Booting --> Fault: Timeout / MPU error @ 0x101004FFD4
+    Online --> PowerLow: 0xabcd4405 arg=0 (clock/power gate)
+    PowerLow --> Online: 0xabcd4405 arg=1 (wake)
+    PowerLow --> DVFS: 0xabcd4406 (PLL/VDD change, requires power=0 bracket)
+    DVFS --> PowerLow: Ack @ cmd_base+0x38
+    Online --> Alert: MSI Vec 10 (PVT temp/voltage) / Hang Monitor (0x10a270)
+    Alert --> Online: rpp_note_irq() decode & clear
+    Online --> ColdReset: Host reload sees 0xABCD (skip upload) or PCIe FLR
+```
+
+### 21.2 Userspace Runtime Power & Modern Standby (MS) State Machine
+
+From `dNPULibrary.dll` (`graph_run.c`: `graphBusyWithMS` `0x180226720`,
+`graphExitWithMS` / `graphIdleWithMS` `0x1802281f0`–`0x1802288e0`,
+`graphPollWithMS` `0x18022b1b0`):
+- `rppRun_t+0x00`: **Device MS State** (`0`=INIT/IDLE, `1`=WORK, `2`=BUSY, `3`=`GRAPH_STATUS_MS_WAIT`)
+- `rppRun_t+0x110`: **Power Status** (`0x0b`=entering MS, `0x0d`=exiting MS / work, `0xff`=abnormal)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Init_0: g_graph_run_get_ins()
+    Init_0 --> Work_1: graphInitQueues() + IOCTL 0x916 ACQUIRE + SCHED_CTRL |= BIT(29)
+    Work_1 --> Busy_2: graphExecQueues() active
+    Busy_2 --> Work_1: graphPollQueues() complete
+    Work_1 --> MS_Wait_3: graphBusyWithMS() (power_status=0x0b)
+    Busy_2 --> MS_Wait_3: graphBusyWithMS() waits for exec drain (power_status=0x0b)
+    MS_Wait_3 --> PollDrain: graphPollWithMS() checks 0x020800f4==0x3ff, 0x03004000==0, 0x03000004==0xff
+    PollDrain --> Work_1: graphExitWithMS() / graphIdleWithMS() (power_status=0x0d)
+    PollDrain --> Abnormal_FF: Timeout (power_status=0xff) -> graphDumpQueues()
+```
+
+### 21.3 Graph Object Lifecycle State Machine (`graph_run.c`)
+
+Each compiled graph transitions through explicit statuses logged in `graph_run.c`,
+with two DDR residency modes: `LOAD_UNIQ` (dedicated DDR slot) and `LOAD_SHAR`
+(shared DDR arena requiring reload before re-exec):
+
+```mermaid
+stateDiagram-v2
+    [*] --> NULL: Graph created
+    NULL --> STATUS_READ: Read & decrypt (graph_crypt.dll) + parse I/O headers (graphInitWithIO)
+    STATUS_READ --> STATUS_LOAD: graphInitWithLoad() DMAs 5 bin sections (g_qXX, g_cdma_desc/data, g_kern_func/para)
+    STATUS_LOAD --> STATUS_EXEC: graphExecWithCopy() + graphExecWithHead() + graphExecWithTail()
+    STATUS_EXEC --> STATUS_POLL: graphPollWithIsr() / graphPollWithReg() observes completion
+    STATUS_POLL --> STATUS_EXEC: LOAD_UNIQ fast re-exec (skip reload, advance tid)
+    STATUS_POLL --> STATUS_LOAD: LOAD_SHAR re-copy weights/descs to shared DDR arena
+    STATUS_EXEC --> STATUS_LOAD: Abort / reload requested
+    STATUS_POLL --> [*]: graphShmFreeQueues() / ~graphContext()
+```
+
+### 21.4 Hardware Scheduler Queue 1 & `sche_desc` Command Engine (`BAR2 + 0x80000`)
+
+Every `sche_desc` command is **32 bytes (256-bit)**; opcode is `word0 & 0x1f`:
+- `0x01`: **START / WAIT_EVENT** (`[19:8]` = 12-bit `start_event_id`)
+- `0x05`: **REG_WRITE_3** (`0xfff1c105` = 3 × `(val, reg_addr)` writes to kick sub-queues)
+- `0x02`: **END / SIGNAL_EVENT** (`[19:8]` = 12-bit `end_event_id`; `bit 5` (`0x20`) = raise completion latch / Vector-1 IRQ)
+
+Event reset before submission (`0x180227240`): for every `0x02` command in the
+descriptor, write `0x1000 | event_id` to `SCHED_EVENT_RESET` (`0x02080158`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Reset: CTRL=0x00100000, IDLE_MASK=0x0fff03ff
+    Reset --> Initialized: Write (ring_size & 0x1fffff) | BIT(29) -> 0x020800f0, arm Q0..Q9
+    Initialized --> EventReset: Write (0x1000 | end_event_id) -> 0x02080158
+    EventReset --> Armed: Q_HEAD_BASE[1]=desc_start, Q_TAIL[1]=desc_start, Q_START[1]=1
+    Armed --> Running: Q_TAIL[1]=desc_start+0xC0, Q_UPDATE[1]=1 (IDLE_MASK bit1 -> 0)
+    Running --> SubQueueKick: Q1 fetches 0xfff1c105 -> writes Q_HEAD/TAIL/START for Q2..Q9
+    SubQueueKick --> CompLatched: Q1 executes end_word (0x22) -> CUR_HEAD=desc_end, COMP_STATUS=0x21, COMP_PAYLOAD_OFF=end_addr, IDLE_MASK=0x0ffe03ff
+    CompLatched --> Idle: Host/ISR reads COMP_STATUS+PAYLOAD_OFF, writes COMP_ACK(0x02080168)=1 -> IDLE_MASK=0x0fff03ff
+    Idle --> EventReset: Next tid (ring_base + tid*0xC0)
+```
+
+### 21.5 Linux Kernel Driver eDMA & Fault Containment State Machine (`driver/`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: rpp_edma_init() (4 wr / 4 rd chans)
+    Idle --> PollingWait: Submit single-block (edma_irq_works == false, e.g. VFIO)
+    Idle --> IrqWait: Submit single-block (edma_irq_works == true, bare metal MSI vec 0)
+    PollingWait --> IrqWait: First MSI vec 0 arrives -> edma_irq_works = true
+    PollingWait --> TailVerify: INT_STATUS done bit observed (~10 us)
+    IrqWait --> TailVerify: complete(xfer_done) wakes waiter
+    TailVerify --> Idle: CONTROL1[6:5] leaves RUNNING/HALTED -> buffer safe to free
+    PollingWait --> EnginePoisoned: Timeout or abort -> abort doorbell, quarantine buffer/pages
+    IrqWait --> EnginePoisoned: Timeout or abort -> abort doorbell, quarantine buffer/pages
+    TailVerify --> DeviceDead: Any register reads 0xffffffff -> rpp_mark_dead(), poison both engines
+    EnginePoisoned --> [*]: Rejects new submits (-EIO) until module unload/reset
+    DeviceDead --> [*]: All MMIO gated, ioctls return -ENODEV
+```

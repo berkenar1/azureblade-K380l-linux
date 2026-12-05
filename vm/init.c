@@ -49,12 +49,36 @@ int main(void)
 	} else {
 		puts("[init] module loaded");
 		sleep(1);
+		int st = 0;
 		if (fork() == 0) {
 			execl("/rpp_test", "rpp_test", NULL);
 			perror("[init] exec rpp_test");
 			_exit(1);
 		}
-		wait(NULL);
+		wait(&st);
+
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && access("/dev/rpp0", F_OK) == 0) {
+			puts("[init] running /rpp_queues (before)");
+			if (fork() == 0) {
+				execl("/rpp_queues", "rpp_queues", NULL);
+				_exit(1);
+			}
+			wait(NULL);
+
+			puts("[init] running /rpp_exec (Queue 1 nop sche_desc)");
+			if (fork() == 0) {
+				execl("/rpp_exec", "rpp_exec", "--timeout", "1000", NULL);
+				_exit(1);
+			}
+			wait(NULL);
+
+			puts("[init] running /rpp_queues (after)");
+			if (fork() == 0) {
+				execl("/rpp_queues", "rpp_queues", NULL);
+				_exit(1);
+			}
+			wait(NULL);
+		}
 
 		/* remove path + second probe (firmware already running) + remove */
 		for (int round = 1; round <= 2; round++) {

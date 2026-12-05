@@ -12,6 +12,7 @@ tools/rpp_test
 vm/rootfs/
 vm/initramfs.cpio.gz
 vm/logs/
+vm/win/
 # Ghidra project (large, regenerable)
 decomp/ghidra_proj/
 # duplicate extraction
@@ -19,3 +20,6 @@ extracted_new/
 *.o.d
 .*.d
 tools/test_blob
+tools/rpp_ioctl_test
+tools/rpp_queues
+tools/rpp_exec
