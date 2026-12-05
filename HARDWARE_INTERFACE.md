@@ -812,12 +812,14 @@ sub-queues `0..9`.
 | `0x020800c0 + q*4` | `0x800c0 + q*4` | `Q_UPDATE[q]` | Write `1` after advancing `Q_TAIL[q]` to execute `[CUR_HEAD .. TAIL)` |
 | `0x020800f0` | `0x800f0` | `SCHED_CTRL` | Global scheduler control (`[20:0]` queue ring size, `bit 29` = enable; reset `0x00100000`) |
 | `0x020800f4` | `0x800f4` | `Q_IDLE_MASK` | 10-bit idle mask (`bit q == 1` idle, `0` busy; `0x3ff` = all idle) |
-| `0x020800f8`..`0x02080110` | `0x800f8`..`0x80110` | `SCHED_IRQ_STAT` | Scheduler interrupt / status / error registers |
-| `0x02080158` | `0x80158` | `SCHED_SYNC` | Scheduler control / sync |
-| `0x02080168` | `0x80168` | `COMP_ACK` | MSI Vector 1 completion / MPU message ACK |
-| `0x0208016c` | `0x8016c` | `COMP_STATUS` | Vector 1 completion status (`rpp_msg.status`) |
+| `0x020800f8`..`0x0208010c` | `0x800f8`..`0x8010c` | `SCHED_IRQ_STAT/CFG` | Scheduler interrupt / status / config (`0x108/0x10c` cleared to `0` at init) |
+| `0x02080110 + i*4` | `0x80110 + i*4` | `SCHED_Q_CREDIT[0..10]` | 11 per-queue credit/burst registers (all initialized to `0x10` at `0x18022a58e`) |
+| `0x02080158` | `0x80158` | `SCHED_EVENT_RESET` | Write `0x1000 \| event_id` to reset hardware event latch (bit 12 self-clearing) |
+| `0x02080168` | `0x80168` | `COMP_ACK` | MSI Vector 1 completion / MPU message ACK (write `1`) |
+| `0x0208016c` | `0x8016c` | `COMP_STATUS` | Vector 1 completion status (`rpp_msg.status`, e.g. `0x21`) |
 | `0x02080170` | `0x80170` | `COMP_PAYLOAD_OFF` | BAR0 byte offset of 32-byte payload (`rpp_msg.payload_off`) |
 | `0x02080174` | `0x80174` | `COMP_CTRL` | Completion / IRQ control |
+| `0x02080190` | `0x80190` | `SCHED_MODE` | Global scheduler mode (initialized to `0x6` at `0x18022a575`) |
 | `0x02080300` | `0x80300` | `SCHED_CFG0` | Scheduler mode / configuration |
 | `0x02080310` | `0x80310` | `SCHED_CFG1` | Scheduler mode / configuration |
 | `0x02080320 + q*4` | `0x80320 + q*4` | `Q_CFG[q]` | Per-queue configuration / base state (dumped in `graphDumpQueues`) |

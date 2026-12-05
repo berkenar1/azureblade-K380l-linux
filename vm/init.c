@@ -65,9 +65,9 @@ int main(void)
 			}
 			wait(NULL);
 
-			puts("[init] running /rpp_exec (Queue 1 nop sche_desc)");
+			puts("[init] running /rpp_exec (Queue 1 -> Queue 2 subq-test)");
 			if (fork() == 0) {
-				execl("/rpp_exec", "rpp_exec", "--timeout", "1000", NULL);
+				execl("/rpp_exec", "rpp_exec", "--subq-test", "--timeout", "1000", NULL);
 				_exit(1);
 			}
 			wait(NULL);

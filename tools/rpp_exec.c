@@ -42,10 +42,14 @@
 #define Q_UPDATE(q)		(0x0c0U + (q) * 4U)
 #define SCHED_CTRL		0x0f0U
 #define SCHED_IDLE_MASK		0x0f4U
+#define SCHED_IRQ_CFG0		0x108U
+#define SCHED_IRQ_CFG1		0x10cU
+#define SCHED_Q_CREDIT(i)	(0x110U + (i) * 4U)	/* i = 0..10 (11 regs = 0x10) */
 #define SCHED_EVENT_RESET	0x158U
 #define COMP_ACK		0x168U
 #define COMP_STATUS		0x16cU
 #define COMP_PAYLOAD_OFF	0x170U
+#define SCHED_MODE		0x190U			/* 0x6 in dNPULibrary.dll */
 
 #define SCHED_CTRL_RING_EN	(1U << 29)
 #define SCHED_CTRL_RING_MASK	0x001fffffU
@@ -185,6 +189,7 @@ static void usage(const char *prog)
 		"  --no-irq        Use end_word 0x02 instead of 0x22 (no completion IRQ)\n"
 		"  --timeout <ms>  Completion timeout in ms (default: 2000)\n"
 		"  --subq <q:file> Load sub-queue binary into slot (up to 4, q=2..9)\n"
+		"  --subq-test     Run built-in Q1 -> Q2 hardware dispatch self-test\n"
 		"  --dry-run       Build & dump sche_desc without opening /dev/rpp0\n",
 		prog);
 }
@@ -196,6 +201,7 @@ int main(int argc, char **argv)
 	uint32_t graph_id = 1;
 	bool want_irq = true;
 	bool dry_run = false;
+	bool subq_test = false;
 	int timeout_ms = 2000;
 	struct subq_spec specs[4];
 	unsigned nspecs = 0;
@@ -213,6 +219,8 @@ int main(int argc, char **argv)
 			want_irq = false;
 		} else if (!strcmp(argv[i], "--dry-run")) {
 			dry_run = true;
+		} else if (!strcmp(argv[i], "--subq-test")) {
+			subq_test = true;
 		} else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) {
 			timeout_ms = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--subq") && i + 1 < argc) {
@@ -285,12 +293,31 @@ int main(int argc, char **argv)
 	}
 	(void)ioctl(fd, RPP_IOCTL_ACQUIRE);
 
-	/* Upload any provided sub-queue files */
-	for (unsigned k = 0; k < nspecs; k++) {
-		if (load_subq_file(fd, &specs[k], &ddr_cursor) < 0) {
+	/* Upload any provided sub-queue files (or built-in Q2 self-test) */
+	if (subq_test && nspecs == 0) {
+		uint32_t q2_desc[16];
+		memset(q2_desc, 0, sizeof(q2_desc));
+		q2_desc[0] = (2U << 8) | 0x01U;		/* +0x00: START event 2 */
+		q2_desc[8] = (2U << 8) | 0x02U;		/* +0x20: END event 2 (no IRQ) */
+		specs[0].q = 2;
+		specs[0].head_addr = ddr_cursor;
+		specs[0].tail_addr = ddr_cursor + sizeof(q2_desc);
+		ddr_cursor += 0x1000U;
+		nspecs = 1;
+		printf("DMA upload built-in Q2 sub-queue (64 B) -> DDR 0x%08x..0x%08x\n",
+		       specs[0].head_addr, specs[0].tail_addr);
+		if (dma_write_buf(fd, q2_desc, sizeof(q2_desc), specs[0].head_addr) < 0) {
 			ioctl(fd, RPP_IOCTL_RELEASE);
 			close(fd);
 			return 1;
+		}
+	} else {
+		for (unsigned k = 0; k < nspecs; k++) {
+			if (load_subq_file(fd, &specs[k], &ddr_cursor) < 0) {
+				ioctl(fd, RPP_IOCTL_RELEASE);
+				close(fd);
+				return 1;
+			}
 		}
 	}
 
@@ -366,17 +393,31 @@ int main(int argc, char **argv)
 
 	uint32_t desc_end = ddr_base + RPP_SCHE_DESC_SIZE;
 
-	/* Enable scheduler ring wrap/dispatch (SCHED_CTRL |= BIT(29), 0x18022a5c0) */
+	/* Full scheduler init from dNPULibrary.dll (0x18022a526..0x18022a65d) */
+	wr32(sched, SCHED_IRQ_CFG0, 0);
+	wr32(sched, SCHED_IRQ_CFG1, 0);
+	wr32(sched, SCHED_MODE, 6);
+	for (unsigned i = 0; i < 11; i++)
+		wr32(sched, SCHED_Q_CREDIT(i), 0x10);
+
 	uint32_t ctrl = rd32(sched, SCHED_CTRL);
-	if (!(ctrl & SCHED_CTRL_RING_EN)) {
-		uint32_t ring_sz = ctrl & SCHED_CTRL_RING_MASK;
-		if (!ring_sz)
-			ring_sz = 0x00100000U;
-		wr32(sched, SCHED_CTRL, ring_sz | SCHED_CTRL_RING_EN);
+	uint32_t ring_sz = ctrl & SCHED_CTRL_RING_MASK;
+	if (!ring_sz)
+		ring_sz = 0x00100000U;
+	wr32(sched, SCHED_CTRL, ring_sz | SCHED_CTRL_RING_EN);
+
+	/* Pre-arm queues 0..9 at empty addresses */
+	for (unsigned q = 0; q < 10; q++) {
+		uint32_t qaddr = ddr_cursor + q * RPP_SUBQ_EMPTY_STRIDE;
+		wr32(sched, Q_HEAD_BASE(q), qaddr);
+		wr32(sched, Q_TAIL(q), qaddr);
+		wr32(sched, Q_START(q), 1);
 	}
 
-	/* Reset hardware event latch for end_event_id (0x180227240: 0x02080158) */
+	/* Reset hardware event latches (0x180227240: 0x02080158) */
 	wr32(sched, SCHED_EVENT_RESET, SCHED_EVENT_RESET_BIT | (graph_id & 0xfffU));
+	if (subq_test)
+		wr32(sched, SCHED_EVENT_RESET, SCHED_EVENT_RESET_BIT | 2U);
 
 	uint64_t t0 = now_us();
 
