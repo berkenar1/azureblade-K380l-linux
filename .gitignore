@@ -23,5 +23,6 @@ tools/test_blob
 tools/rpp_ioctl_test
 tools/rpp_queues
 tools/rpp_exec
+tools/rpp_cli
 lib/librpp.a
 lib/librpp.so

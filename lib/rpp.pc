@@ -1,0 +1,10 @@
+prefix=/usr/local
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: librpp
+Description: Linux userspace runtime for AzurEngine / AzureBlade K-series NPU
+Version: 1.0.0
+Libs: -L${libdir} -lrpp
+Cflags: -I${includedir}

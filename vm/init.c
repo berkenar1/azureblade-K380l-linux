@@ -78,6 +78,18 @@ int main(void)
 				_exit(1);
 			}
 			wait(NULL);
+
+			puts("[init] running /rpp_cli info + memtest");
+			if (fork() == 0) {
+				execl("/rpp_cli", "rpp_cli", "info", NULL);
+				_exit(1);
+			}
+			wait(NULL);
+			if (fork() == 0) {
+				execl("/rpp_cli", "rpp_cli", "memtest", NULL);
+				_exit(1);
+			}
+			wait(NULL);
 		}
 
 		/* remove path + second probe (firmware already running) + remove */

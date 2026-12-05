@@ -1,0 +1,256 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * rpp_cli - Unified Linux CLI for AzurEngine / AzureBlade NPU (built on librpp)
+ *
+ * Subcommands:
+ *   info                     Device, power/freq, SoC core/CDMA, and 10-queue status
+ *   power <active|sleep>     Set MPU power state (0=active, 1=sleep)
+ *   freq <hex>               Set MPU DVFS frequency parameter (e.g. 0x1d)
+ *   memtest                  Probe physical LPDDR capacity (up to 8 GiB) + eDMA MB/s
+ *   run <graph.bin>          Load and execute a compiled RPP TLV graph
+ */
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../lib/rpp.h"
+
+static uint64_t now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static int cmd_info(struct rpp_ctx *ctx, const char *dev)
+{
+	struct rpp_dev_info info;
+	struct rpp_sched_snapshot st;
+
+	if (rpp_get_info(ctx, &info) < 0 || rpp_sched_status(ctx, &st) < 0) {
+		perror("rpp_get_info/status");
+		return 1;
+	}
+
+	printf("AzurEngine / AzureBlade NPU (%s)\n", dev);
+	printf("  PCIe BDF   : %s (%s BAR)\n", info.bdf, info.small_bar ? "Small" : "Normal");
+	printf("  BARs       : BAR0=%" PRIu64 " MiB  BAR2=%" PRIu64 " KiB (@ 0x%" PRIx64 ")  BAR4=%" PRIu64 " KiB\n",
+	       info.bar0_size >> 20, info.bar2_size >> 10, info.bar2_phys, info.bar4_size >> 10);
+	printf("  eDMA       : %u wr / %u rd channels   ready_flags=0x%x\n",
+	       info.wr_chans, info.rd_chans, info.ready_flags);
+	printf("  Power/Freq : power=%u (%s)  freq_param=0x%x\n",
+	       info.power_state, info.power_state ? "SLEEP" : "ACTIVE", info.freq_param);
+	if (st.soc_valid)
+		printf("  SoC Status : CORE_BUSY=0x%x (%s)  CDMA_IDLE=0x%02x (%s)\n",
+		       st.core_busy, st.core_busy ? "BUSY" : "idle",
+		       st.cdma_idle, st.cdma_idle == 0xff ? "all idle" : "busy");
+	printf("  Scheduler  : CTRL=0x%08x IDLE_MASK=0x%08x COMP_STATUS=0x%08x COMP_OFF=0x%08x\n",
+	       st.ctrl, st.idle_mask, st.comp_status, st.comp_payload_off);
+	return 0;
+}
+
+static int cmd_memtest(struct rpp_ctx *ctx)
+{
+	/*
+	 * Probe physical LPDDR capacity at power-of-two boundaries using a 4 KiB
+	 * pattern + alias check against offset 0x00100000 (detects address wrap).
+	 */
+	static const uint64_t probes[] = {
+		128ULL << 20,
+		512ULL << 20,
+		1ULL << 30,
+		2ULL << 30,
+		4ULL << 30,
+		6ULL << 30,
+		(8ULL << 30) - 0x100000ULL,
+	};
+	const uint64_t base_ref = 0x00100000ULL;
+	uint32_t ref_pat[1024], probe_pat[1024], rb[1024], ref_rb[1024];
+	uint64_t max_ok = 0;
+
+	for (unsigned i = 0; i < 1024; i++)
+		ref_pat[i] = 0xcafe0000U | i;
+	if (rpp_dma_write(ctx, ref_pat, sizeof(ref_pat), base_ref) < 0) {
+		perror("rpp_dma_write(ref)");
+		return 1;
+	}
+
+	printf("LPDDR Capacity Probe:\n");
+	for (unsigned k = 0; k < sizeof(probes) / sizeof(probes[0]); k++) {
+		uint64_t addr = probes[k] - 0x1000ULL;
+		for (unsigned i = 0; i < 1024; i++)
+			probe_pat[i] = (0x5a000000U | (k << 16) | i);
+		memset(rb, 0, sizeof(rb));
+		memset(ref_rb, 0, sizeof(ref_rb));
+
+		if (rpp_dma_write(ctx, probe_pat, sizeof(probe_pat), addr) < 0 ||
+		    rpp_dma_read(ctx, rb, sizeof(rb), addr) < 0 ||
+		    rpp_dma_read(ctx, ref_rb, sizeof(ref_rb), base_ref) < 0) {
+			printf("  @ %4" PRIu64 " MiB (0x%09" PRIx64 "): DMA ERROR\n",
+			       probes[k] >> 20, addr);
+			break;
+		}
+		bool data_ok = (memcmp(rb, probe_pat, sizeof(rb)) == 0);
+		bool no_alias = (memcmp(ref_rb, ref_pat, sizeof(ref_rb)) == 0);
+		printf("  @ %4" PRIu64 " MiB (0x%09" PRIx64 "): %s%s\n",
+		       probes[k] >> 20, addr,
+		       data_ok ? "OK" : "MISMATCH",
+		       no_alias ? "" : " (ALIAS/WRAP!)");
+		if (data_ok && no_alias)
+			max_ok = probes[k];
+		else
+			break;
+	}
+	printf("Detected usable LPDDR: >= %" PRIu64 " MiB (%.1f GiB)\n",
+	       max_ok >> 20, (double)max_ok / (1024.0 * 1024.0 * 1024.0));
+
+	/* 4 MiB H2D / D2H eDMA throughput benchmark */
+	const size_t bench_sz = 4U * 1024U * 1024U;
+	uint8_t *tx = malloc(bench_sz);
+	uint8_t *rx = malloc(bench_sz);
+	if (!tx || !rx) {
+		free(tx);
+		free(rx);
+		return 1;
+	}
+	for (size_t i = 0; i < bench_sz; i++)
+		tx[i] = (uint8_t)((i * 31U) ^ 0x5aU);
+
+	uint64_t t0 = now_us();
+	int rc1 = rpp_dma_write(ctx, tx, bench_sz, 0x00200000ULL);
+	uint64_t t1 = now_us();
+	int rc2 = rpp_dma_read(ctx, rx, bench_sz, 0x00200000ULL);
+	uint64_t t2 = now_us();
+
+	if (rc1 == 0 && rc2 == 0 && memcmp(tx, rx, bench_sz) == 0) {
+		double h2d_mbs = (double)bench_sz / ((double)(t1 - t0 ? t1 - t0 : 1));
+		double d2h_mbs = (double)bench_sz / ((double)(t2 - t1 ? t2 - t1 : 1));
+		printf("eDMA 4 MiB Benchmark : H2D %.1f MB/s (%" PRIu64 " us)  D2H %.1f MB/s (%" PRIu64 " us) [OK]\n",
+		       h2d_mbs, t1 - t0, d2h_mbs, t2 - t1);
+	} else {
+		fprintf(stderr, "eDMA 4 MiB Benchmark FAILED\n");
+		free(tx);
+		free(rx);
+		return 1;
+	}
+	free(tx);
+	free(rx);
+	return 0;
+}
+
+static int cmd_run(struct rpp_ctx *ctx, const char *path)
+{
+	struct stat st;
+	int f = open(path, O_RDONLY);
+	if (f < 0) {
+		perror(path);
+		return 1;
+	}
+	if (fstat(f, &st) < 0 || st.st_size <= 0) {
+		close(f);
+		return 1;
+	}
+	size_t len = (size_t)st.st_size;
+	void *buf = malloc(len);
+	if (!buf || read(f, buf, len) != (ssize_t)len) {
+		perror("read");
+		free(buf);
+		close(f);
+		return 1;
+	}
+	close(f);
+
+	struct rpp_graph g;
+	int rc = rpp_graph_load(ctx, buf, len, &g);
+	free(buf);
+	if (rc < 0) {
+		perror("rpp_graph_load");
+		return 1;
+	}
+	printf("Loaded %s: %u sections (%" PRIu64 " B), %u subq, %u in / %u out tensors\n",
+	       path, g.sections_loaded, g.total_dma_bytes, g.num_subq, g.num_inputs, g.num_outputs);
+
+	if (rpp_sched_init(ctx, 0x00104000U) < 0) {
+		perror("rpp_sched_init");
+		return 1;
+	}
+	struct rpp_exec_result res;
+	rc = rpp_graph_exec(ctx, &g, 0x00100000U, 0x00104000U, true, 2000, &res);
+	printf("Exec %" PRIu64 " us: cur_head=0x%08x idle=0x%03x comp=0x%08x\n",
+	       res.elapsed_us, res.cur_head_after, res.idle_mask, res.comp_status);
+	return rc == 0 ? 0 : 1;
+}
+
+static void usage(const char *prog)
+{
+	fprintf(stderr,
+		"Usage: %s [-d /dev/rpp0] <command> [args]\n"
+		"Commands:\n"
+		"  info                 Show device, power/freq, SoC, and scheduler status\n"
+		"  power <active|sleep> Set MPU power state\n"
+		"  freq <hex>           Set MPU frequency param (e.g. 0x1d)\n"
+		"  memtest              Probe LPDDR size (up to 8 GiB) and eDMA bandwidth\n"
+		"  run <graph.bin>      Load and execute a compiled RPP TLV graph\n",
+		prog);
+}
+
+int main(int argc, char **argv)
+{
+	const char *dev = "/dev/rpp0";
+	int argi = 1;
+
+	if (argi + 1 < argc && !strcmp(argv[argi], "-d")) {
+		dev = argv[argi + 1];
+		argi += 2;
+	}
+	if (argi >= argc) {
+		usage(argv[0]);
+		return 1;
+	}
+
+	const char *cmd = argv[argi++];
+	struct rpp_ctx *ctx = rpp_open(dev);
+	if (!ctx) {
+		perror(dev);
+		return 1;
+	}
+
+	int rc = 0;
+	if (!strcmp(cmd, "info")) {
+		rc = cmd_info(ctx, dev);
+	} else if (!strcmp(cmd, "power") && argi < argc) {
+		uint32_t st = (!strcmp(argv[argi], "sleep") || !strcmp(argv[argi], "1"))
+			      ? RPP_POWER_SLEEP : RPP_POWER_ACTIVE;
+		if (rpp_set_power(ctx, st) < 0) {
+			perror("rpp_set_power");
+			rc = 1;
+		} else {
+			printf("power set to %s (%u)\n", st ? "SLEEP" : "ACTIVE", st);
+		}
+	} else if (!strcmp(cmd, "freq") && argi < argc) {
+		uint32_t f = (uint32_t)strtoul(argv[argi], NULL, 0);
+		if (rpp_set_freq(ctx, f) < 0) {
+			perror("rpp_set_freq");
+			rc = 1;
+		} else {
+			printf("freq_param set to 0x%x\n", f);
+		}
+	} else if (!strcmp(cmd, "memtest")) {
+		rc = cmd_memtest(ctx);
+	} else if (!strcmp(cmd, "run") && argi < argc) {
+		rc = cmd_run(ctx, argv[argi]);
+	} else {
+		usage(argv[0]);
+		rc = 1;
+	}
+
+	rpp_close(ctx);
+	return rc;
+}
