@@ -130,6 +130,40 @@ void rpp_sche_desc_build(struct rpp_sche_desc *desc, uint16_t graph_id,
 int rpp_sched_exec(struct rpp_ctx *ctx, const struct rpp_sche_desc *desc,
 		   uint32_t ddr_addr, int timeout_ms, struct rpp_exec_result *res);
 
+/* Compiled RPP graph TLV container (HARDWARE_INTERFACE.md §22) */
+#define RPP_SEC_TYPE_MASK	0xff7ffff0U
+#define RPP_SEC_META		0x00000800U
+#define RPP_SEC_IO_INPUT	0x00001000U
+#define RPP_SEC_IO_OUTPUT	0x00002000U
+#define RPP_SEC_QUEUE_MAP	0x00004000U
+#define RPP_SEC_CDMA_DATA	0x00010000U
+#define RPP_SEC_CDMA_DESC	0x00040000U
+#define RPP_SEC_KERN_PARA	0x00080000U
+#define RPP_SEC_KERN_FUNC	0x00100000U
+#define RPP_SEC_SCHE_DESC	0x00200000U
+
+struct rpp_graph_section_hdr {
+	uint32_t content_type;
+	uint32_t length;
+	uint64_t dev_addr;
+};
+
+struct rpp_graph {
+	struct rpp_subq_entry subq[4];
+	unsigned num_subq;
+	uint16_t start_event_id;
+	uint16_t end_event_id;
+	unsigned sections_loaded;
+	uint64_t total_dma_bytes;
+};
+
+/* Compiled graph TLV loader & executor */
+int rpp_graph_load(struct rpp_ctx *ctx, const void *blob, size_t blob_len,
+		   struct rpp_graph *out);
+int rpp_graph_exec(struct rpp_ctx *ctx, const struct rpp_graph *g,
+		   uint32_t desc_ddr_addr, uint32_t empty_ring_base,
+		   bool want_irq, int timeout_ms, struct rpp_exec_result *res);
+
 #ifdef __cplusplus
 }
 #endif

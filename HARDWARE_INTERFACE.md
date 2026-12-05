@@ -981,3 +981,38 @@ stateDiagram-v2
     EnginePoisoned --> [*]: Rejects new submits (-EIO) until module unload/reset
     DeviceDead --> [*]: All MMIO gated, ioctls return -ENODEV
 ```
+
+---
+
+## 22. Compiled RPP Graph Binary Container Format (`graphInitWithLoad`)
+
+Reverse-engineered from `dNPULibrary.dll` (`0x180229740`–`0x18022a0ba`).
+An unencrypted compiled RPP graph binary (`graph_param_*` / `g_weights.bin`) is
+a flat stream of **16-byte little-endian TLV section headers** followed
+immediately by `length` bytes of payload (next header at `offset + 0x10 + length`):
+
+```c
+struct rpp_graph_section_hdr {
+    uint32_t content_type;   /* +0x00: masked with 0xff7ffff0 */
+    uint32_t length;         /* +0x04: payload byte length */
+    uint64_t dev_addr;       /* +0x08: target device LPDDR address (< 8 GiB / 0x200000000) */
+};
+```
+
+| `content_type & 0xff7ffff0` | Section | Loader Action |
+|---|---|---|
+| `0x00000800` | Metadata / skip | Advance past payload |
+| `0x00001000` | Input tensor header | Parse input tensor name/shape/offset |
+| `0x00002000` | Output tensor header | Parse output tensor name/shape/offset |
+| `0x00004000` | Queue map entry (12 B) | `{ u32 queue_id (0..9), u32 qsize, u32 qbase }` — registers up to 4 sub-queues for master `sche_desc` |
+| `0x00010000` | `g_cdma_data_module%03d.bin` | DMA weights / constant tensors to `dev_addr` |
+| `0x00010080` / `0x00020080` | Dynamic I/O / ext | Dynamic tensor descriptors |
+| `0x00040000` | `g_cdma_desc_module%03d.bin` | DMA CDMA transfer descriptors to `dev_addr` |
+| `0x00080000` | `g_kern_para_module%03d.bin` | DMA NPU kernel parameters to `dev_addr` |
+| `0x00100000` | `g_kern_func_module%03d.bin` | DMA NPU kernel microcode to `dev_addr` |
+| `0x00200000` | `g_q%02d_sche_desc.bin` | DMA sub-queue descriptors to `dev_addr`; master sub-queue (`q == 6`) carries `start_event_id` & `end_event_id` in its 32-byte `0x02` commands |
+
+Note: `graph_crypt.dll` (22 KB) exports `weights_decrypt` / `weights_encrypt`
+for optional encrypted weight containers. The open-source `librpp` loader
+(`rpp_graph_load()` / `rpp_graph_exec()`) implements the standard unencrypted
+TLV container ABI directly.

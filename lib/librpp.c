@@ -509,3 +509,115 @@ int rpp_sched_exec(struct rpp_ctx *ctx, const struct rpp_sche_desc *desc,
 	}
 	return (cur_done || got_irq) ? 0 : -1;
 }
+
+int rpp_graph_load(struct rpp_ctx *ctx, const void *blob, size_t blob_len,
+		   struct rpp_graph *out)
+{
+	const uint8_t *p = (const uint8_t *)blob;
+	size_t off = 0;
+
+	if (!ctx || !blob || !out || blob_len < sizeof(struct rpp_graph_section_hdr)) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	out->start_event_id = 1;
+	out->end_event_id = 1;
+
+	while (off + sizeof(struct rpp_graph_section_hdr) <= blob_len) {
+		struct rpp_graph_section_hdr hdr;
+		memcpy(&hdr, p + off, sizeof(hdr));
+		size_t payload_off = off + sizeof(hdr);
+
+		if (hdr.length > blob_len - payload_off) {
+			errno = EINVAL;
+			return -1;
+		}
+		const uint8_t *payload = p + payload_off;
+		uint32_t type = hdr.content_type & RPP_SEC_TYPE_MASK;
+
+		switch (type) {
+		case RPP_SEC_QUEUE_MAP:
+			if (hdr.length == 12 && out->num_subq < 4) {
+				uint32_t qid, qsize, qbase;
+				memcpy(&qid, payload + 0, 4);
+				memcpy(&qsize, payload + 4, 4);
+				memcpy(&qbase, payload + 8, 4);
+				if (qid < RPP_NUM_QUEUES) {
+					out->subq[out->num_subq].queue = (uint8_t)qid;
+					out->subq[out->num_subq].head_addr = qbase;
+					out->subq[out->num_subq].tail_addr = qbase + qsize;
+					out->num_subq++;
+				}
+			}
+			break;
+		case RPP_SEC_CDMA_DATA:
+		case RPP_SEC_CDMA_DESC:
+		case RPP_SEC_KERN_PARA:
+		case RPP_SEC_KERN_FUNC:
+		case RPP_SEC_SCHE_DESC:
+			if (hdr.length > 0) {
+				if (hdr.dev_addr + hdr.length > 0x200000000ULL) {
+					errno = ERANGE;
+					return -1;
+				}
+				if (rpp_dma_write(ctx, payload, hdr.length, hdr.dev_addr) < 0)
+					return -1;
+				out->sections_loaded++;
+				out->total_dma_bytes += hdr.length;
+			}
+			/* Extract start/end event IDs from 32-byte 0x02 commands if present */
+			if (type == RPP_SEC_SCHE_DESC && hdr.length >= 32) {
+				for (size_t cmd_off = 0; cmd_off + 32 <= hdr.length; cmd_off += 32) {
+					uint32_t w0;
+					memcpy(&w0, payload + cmd_off, 4);
+					if ((w0 & 0x1fU) == 0x02U) {
+						uint16_t ev = (uint16_t)((w0 >> 8) & 0xfffU);
+						if (cmd_off == 0)
+							out->start_event_id = ev;
+						out->end_event_id = ev;
+					}
+				}
+			}
+			break;
+		case RPP_SEC_META:
+		case RPP_SEC_IO_INPUT:
+		case RPP_SEC_IO_OUTPUT:
+		case 0x00010080U:
+		case 0x00020080U:
+			break;
+		default:
+			errno = EPROTO;
+			return -1;
+		}
+		off = payload_off + hdr.length;
+	}
+	return 0;
+}
+
+int rpp_graph_exec(struct rpp_ctx *ctx, const struct rpp_graph *g,
+		   uint32_t desc_ddr_addr, uint32_t empty_ring_base,
+		   bool want_irq, int timeout_ms, struct rpp_exec_result *res)
+{
+	struct rpp_subq_entry subq[4];
+	struct rpp_sche_desc desc;
+
+	if (!ctx || !g) {
+		errno = EINVAL;
+		return -1;
+	}
+	for (unsigned k = 0; k < 4; k++) {
+		if (k < g->num_subq) {
+			subq[k] = g->subq[k];
+		} else {
+			unsigned q = k + 2;
+			uint32_t addr = empty_ring_base + q * RPP_SUBQ_EMPTY_STRIDE;
+			subq[k].queue = (uint8_t)q;
+			subq[k].head_addr = addr;
+			subq[k].tail_addr = addr;
+		}
+	}
+	rpp_sche_desc_build(&desc, g->end_event_id, subq, want_irq);
+	desc.start_word = ((uint32_t)(g->start_event_id & 0xfffU) << 8) | 0x01U;
+	return rpp_sched_exec(ctx, &desc, desc_ddr_addr, timeout_ms, res);
+}
