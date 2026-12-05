@@ -45,8 +45,8 @@ static int load(const char *params)
 int main(void)
 {
 	static const struct { const char *params, *env, *tag; int recovery; } rounds[] = {
-		{ "sim=1",            "RPP_EXPECT_MSGS=3", "mailbox off", 0 },
-		{ "sim=1 mpu_cmds=7", "RPP_MBOX=1 RPP_RECOVERY=1",  "mailbox on", 1 },
+		{ "sim=1 mpu_cmds=0", "RPP_EXPECT_MSGS=3", "mailbox off", 0 },
+		{ "sim=1",            "RPP_MBOX=1 RPP_RECOVERY=1", "mailbox on (default)", 1 },
 	};
 	int i, rc;
 

@@ -26,21 +26,19 @@ module_param(stage, uint, 0444);
 MODULE_PARM_DESC(stage, "bring-up depth: 0 map only, 1 +eDMA init, 2 +firmware (default)");
 
 /*
- * MPU runtime commands are OFF by default: a frequency/voltage or power-state
- * change that the chip does not accept can drop it off the PCIe bus, and the
- * next CPU MMIO read then raises a fatal machine check on the HOST (seen on
- * this laptop, even with the card passed through to a VM).
- *   bit 0: power-state mailbox (0xabcd4405), post-boot "active" + ioctl
+ * MPU runtime mailbox commands (bitmask, default 7 = all enabled):
+ *   bit 0: power-state mailbox (0xabcd4405; 0 = active/wake, 1 = sleep)
  *   bit 1: frequency mailbox (0xabcd4406), post-boot default + ioctl
  *   bit 2: MPU interrupt enable (0xabcd4000 @ cmd_base+0x64, FUN_14000f004)
+ * Pass mpu_cmds=0 to disable mailbox commands for bringup/debugging.
  */
-uint mpu_cmds;
+uint mpu_cmds = 7;
 module_param(mpu_cmds, uint, 0444);
-MODULE_PARM_DESC(mpu_cmds, "enable MPU mailbox commands: bit0 power, bit1 freq, bit2 isr_en (default 0 = off)");
+MODULE_PARM_DESC(mpu_cmds, "enable MPU mailbox commands: bit0 power, bit1 freq, bit2 isr_en (default 7 = all)");
 
-static uint msi_vecs = 1;
+static uint msi_vecs = 16;
 module_param(msi_vecs, uint, 0444);
-MODULE_PARM_DESC(msi_vecs, "MSI vectors to request (1 = eDMA only, 16 = also MPU msg/notify like Windows)");
+MODULE_PARM_DESC(msi_vecs, "MSI vectors to request (default 16 like Windows, auto-falls back to 1)");
 
 /*
  * MSI: Windows asks for up to 16 messages and uses 0 (eDMA), 1 (MPU message,
@@ -392,6 +390,8 @@ static int rpp_suspend(struct device *dev)
 	struct rpp_dev *rdev = dev_get_drvdata(dev);
 
 	down_write(&rdev->lifetime);	/* no ioctl may run across suspend */
+	if (rdev->fw_loaded && !rpp_dev_is_dead(rdev) && (mpu_cmds & 1))
+		(void)rpp_mpu_set_power(rdev, 1);	/* sleep / clocks off */
 	rpp_edma_quiesce(rdev);
 	rdev->fw_loaded = false;
 	rdev->ready_flags = 0;

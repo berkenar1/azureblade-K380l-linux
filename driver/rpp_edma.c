@@ -79,7 +79,6 @@ MODULE_PARM_DESC(dead_events, "read-only: device-dead latches observed");
  * hardware paths.
  */
 static u32 *ew_mock_sink;		/* test RAM backing the mocked register */
-static u32 ew_mock_last_reg;		/* reg offset of the last mocked write */
 static bool ew_gate_armed;		/* gate the next ew() exactly once */
 static bool ew_gate_used;		/* one-shot guard */
 static DECLARE_COMPLETION(ew_reached);	/* ew() has passed the live check */
@@ -328,7 +327,6 @@ static inline void ew(struct rpp_dev *rdev, u32 reg, u32 v)
 	}
 	dev_writes++;
 	if (unlikely(ew_mock_sink)) {
-		ew_mock_last_reg = reg;
 		WRITE_ONCE(*ew_mock_sink, v);	/* mocked register, not real MMIO */
 		return;
 	}

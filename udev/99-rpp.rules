@@ -1,0 +1,3 @@
+# AzurEngine / AzureBlade K-series NPU (/dev/rppN)
+# Allow members of the 'render' group (non-root users) to open /dev/rpp*.
+KERNEL=="rpp[0-9]*", SUBSYSTEM=="misc", GROUP="render", MODE="0660"
