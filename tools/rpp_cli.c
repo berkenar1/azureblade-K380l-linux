@@ -111,11 +111,11 @@ static int cmd_memtest(struct rpp_ctx *ctx)
 	printf("Detected usable LPDDR: >= %" PRIu64 " MiB (%.1f GiB)\n",
 	       max_ok >> 20, (double)max_ok / (1024.0 * 1024.0 * 1024.0));
 
-	/* 4 MiB H2D / D2H eDMA throughput benchmark */
+	/* 4 MiB H2D / D2H eDMA throughput benchmark (2 MiB aligned for THP coalescing) */
 	const size_t bench_sz = 4U * 1024U * 1024U;
-	uint8_t *tx = malloc(bench_sz);
-	uint8_t *rx = malloc(bench_sz);
-	if (!tx || !rx) {
+	uint8_t *tx = NULL, *rx = NULL;
+	if (posix_memalign((void **)&tx, 2U << 20, bench_sz) != 0 ||
+	    posix_memalign((void **)&rx, 2U << 20, bench_sz) != 0) {
 		free(tx);
 		free(rx);
 		return 1;

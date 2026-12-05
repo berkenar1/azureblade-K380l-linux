@@ -535,10 +535,23 @@ static int rpp_edma_wait(struct rpp_dev *rdev, int engine, int ch,
 		if (v != 0xffffffff && !(v & mask))
 			ret = -ETIMEDOUT;
 	} else {
-		ret = readx_poll_timeout(ioread32, rdev->edma + stat_reg, v,
-					 (v & mask) || v == 0xffffffff ||
-					 (atomic_read(&rdev->edma_int_seen[engine]) & mask),
-					 10, 5000000);
+		/* Fast-path brief spin for sub-10us segments before sleeping poll */
+		int spin;
+
+		for (spin = 0; spin < 200; spin++) {
+			v = ioread32(rdev->edma + stat_reg);
+			if ((v & mask) || v == 0xffffffff ||
+			    (atomic_read(&rdev->edma_int_seen[engine]) & mask))
+				break;
+			cpu_relax();
+		}
+		if (!((v & mask) || v == 0xffffffff ||
+		      (atomic_read(&rdev->edma_int_seen[engine]) & mask))) {
+			ret = readx_poll_timeout(ioread32, rdev->edma + stat_reg, v,
+						 (v & mask) || v == 0xffffffff ||
+						 (atomic_read(&rdev->edma_int_seen[engine]) & mask),
+						 10, 5000000);
+		}
 		if (!ret) {
 			u32 seen = atomic_fetch_andnot(mask, &rdev->edma_int_seen[engine]) & mask;
 

@@ -255,37 +255,20 @@ int rpp_set_freq(struct rpp_ctx *ctx, uint32_t freq_param)
 static int rpp_dma_zc(struct rpp_ctx *ctx, void *host_buf, size_t len,
 		      uint64_t dev_addr, bool is_write)
 {
-	void *aligned = NULL;
-	size_t alloc_len;
 	struct rpp_dma_xfer x = RPP_DMA_XFER_INIT;
-	int rc;
 
 	if (!ctx || !host_buf || len == 0) {
 		errno = EINVAL;
 		return -1;
 	}
-	alloc_len = (len + 4095U) & ~4095U;
-	if (posix_memalign(&aligned, 4096, alloc_len) != 0) {
-		errno = ENOMEM;
-		return -1;
-	}
-	if (is_write) {
-		memset(aligned, 0, alloc_len);
-		memcpy(aligned, host_buf, len);
-	} else {
-		memset(aligned, 0, alloc_len);
-	}
 
+	/* Kernel zero-copy ioctl pins arbitrary user pages directly via pin_user_pages_fast */
 	x.size = (uint32_t)len;
-	x.host_addr = (uintptr_t)aligned;
-	x.mem_size = alloc_len;
+	x.host_addr = (uintptr_t)host_buf;
+	x.mem_size = len;
 	x.dev_addr = dev_addr;
 
-	rc = ioctl(ctx->fd, is_write ? RPP_IOCTL_DMA_WRITE_ZC : RPP_IOCTL_DMA_READ_ZC, &x);
-	if (rc == 0 && !is_write)
-		memcpy(host_buf, aligned, len);
-	free(aligned);
-	return rc;
+	return ioctl(ctx->fd, is_write ? RPP_IOCTL_DMA_WRITE_ZC : RPP_IOCTL_DMA_READ_ZC, &x);
 }
 
 int rpp_dma_write(struct rpp_ctx *ctx, const void *host_buf, size_t len, uint64_t dev_addr)
