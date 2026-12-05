@@ -9,11 +9,11 @@ rpp_test: rpp_test.c
 rpp_ioctl_test: rpp_ioctl_test.c
 	$(CC) $(CFLAGS) -o $@ $<
 
-rpp_queues: rpp_queues.c
-	$(CC) $(CFLAGS) -o $@ $<
+rpp_queues: rpp_queues.c ../lib/librpp.c ../lib/rpp.h
+	$(CC) $(CFLAGS) -o $@ rpp_queues.c ../lib/librpp.c
 
-rpp_exec: rpp_exec.c
-	$(CC) $(CFLAGS) -o $@ $<
+rpp_exec: rpp_exec.c ../lib/librpp.c ../lib/rpp.h
+	$(CC) $(CFLAGS) -o $@ rpp_exec.c ../lib/librpp.c
 
 test_blob: test_blob.c ../driver/rpp_blob.c ../driver/rpp_blob.h
 	$(CC) $(CFLAGS) -o $@ test_blob.c ../driver/rpp_blob.c

@@ -1,0 +1,511 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * librpp - Linux Userspace Runtime Library for AzurEngine / AzureBlade NPU
+ */
+#define _GNU_SOURCE
+#include "rpp.h"
+#include "../driver/rpp_uapi.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define RPP_SMALL_BAR_LEN	(2U * 1024U * 1024U)
+#define RPP_SCHED_SMALL_OFF	0x00080000U
+#define RPP_SCHED_NORM_OFF	0x02080000U
+#define RPP_SCHED_DEV_BASE	0x02080000U
+#define RPP_SUBQ_EMPTY_STRIDE	0x00001000U
+
+#define Q_HEAD_BASE(q)		(0x000U + (q) * 4U)
+#define Q_CUR_HEAD(q)		(0x030U + (q) * 4U)
+#define Q_TAIL(q)		(0x060U + (q) * 4U)
+#define Q_START(q)		(0x090U + (q) * 4U)
+#define Q_UPDATE(q)		(0x0c0U + (q) * 4U)
+#define Q_CFG(q)		(0x320U + (q) * 4U)
+
+#define SCHED_CTRL		0x0f0U
+#define SCHED_IDLE_MASK		0x0f4U
+#define SCHED_IRQ_STAT(i)	(0x0f8U + (i) * 4U)
+#define SCHED_IRQ_CFG0		0x108U
+#define SCHED_IRQ_CFG1		0x10cU
+#define SCHED_Q_CREDIT(i)	(0x110U + (i) * 4U)
+#define SCHED_EVENT_RESET	0x158U
+#define COMP_ACK		0x168U
+#define COMP_STATUS		0x16cU
+#define COMP_PAYLOAD_OFF	0x170U
+#define COMP_CTRL		0x174U
+#define SCHED_MODE		0x190U
+#define SCHED_CFG0		0x300U
+#define SCHED_CFG1		0x310U
+
+#define SCHED_CTRL_RING_EN	(1U << 29)
+#define SCHED_CTRL_RING_MASK	0x001fffffU
+#define SCHED_EVENT_RESET_BIT	(1U << 12)
+
+_Static_assert(sizeof(struct rpp_subq_cmd) == 0x20, "rpp_subq_cmd size");
+_Static_assert(sizeof(struct rpp_sche_desc) == RPP_SCHE_DESC_SIZE, "rpp_sche_desc size");
+
+struct rpp_ctx {
+	int fd;
+	int efd;
+	bool ev_registered;
+	struct rpp_bar_map bar2;
+	void *bar2_map;
+	volatile uint8_t *sched;
+	uint32_t sched_off;
+	bool small_bar;
+};
+
+static inline uint32_t rd32(const volatile uint8_t *base, uint32_t off)
+{
+	return *(const volatile uint32_t *)(base + off);
+}
+
+static inline void wr32(volatile uint8_t *base, uint32_t off, uint32_t val)
+{
+	*(volatile uint32_t *)(base + off) = val;
+}
+
+static uint64_t now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+struct rpp_ctx *rpp_open(const char *dev_path)
+{
+	const char *path = dev_path ? dev_path : "/dev/rpp0";
+	struct rpp_ctx *ctx = calloc(1, sizeof(*ctx));
+	if (!ctx)
+		return NULL;
+
+	ctx->fd = open(path, O_RDWR | O_CLOEXEC);
+	ctx->efd = -1;
+	if (ctx->fd < 0)
+		goto fail;
+
+	if (ioctl(ctx->fd, RPP_IOCTL_PING) < 0)
+		goto fail;
+
+	(void)ioctl(ctx->fd, RPP_IOCTL_ACQUIRE);
+
+	ctx->bar2.bar_index = 1;
+	if (ioctl(ctx->fd, RPP_IOCTL_MAP_BAR, &ctx->bar2) < 0)
+		goto fail_rel;
+
+	if (ctx->bar2.length == RPP_SMALL_BAR_LEN) {
+		ctx->small_bar = true;
+		ctx->sched_off = RPP_SCHED_SMALL_OFF;
+	} else if (ctx->bar2.length >= RPP_SCHED_NORM_OFF + 0x400U) {
+		ctx->small_bar = false;
+		ctx->sched_off = RPP_SCHED_NORM_OFF;
+	} else {
+		errno = EINVAL;
+		goto fail_unmap_ioctl;
+	}
+
+	ctx->bar2_map = mmap(NULL, ctx->bar2.length, PROT_READ | PROT_WRITE,
+			     MAP_SHARED, ctx->fd, (off_t)1ULL << RPP_MMAP_SLOT_SHIFT);
+	if (ctx->bar2_map == MAP_FAILED) {
+		ctx->bar2_map = NULL;
+		goto fail_unmap_ioctl;
+	}
+
+	ctx->sched = (volatile uint8_t *)ctx->bar2_map + ctx->sched_off;
+	if (rd32(ctx->sched, SCHED_IDLE_MASK) == 0xffffffffU) {
+		errno = ENODEV;
+		goto fail_munmap;
+	}
+
+	ctx->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (ctx->efd >= 0) {
+		struct rpp_event_reg ev = {
+			.eventfd = ctx->efd,
+			.index = RPP_EVENT_MPU_MSG,
+		};
+		if (ioctl(ctx->fd, RPP_IOCTL_REG_EVENT, &ev) == 0)
+			ctx->ev_registered = true;
+	}
+	return ctx;
+
+fail_munmap:
+	munmap(ctx->bar2_map, ctx->bar2.length);
+fail_unmap_ioctl:
+	(void)ioctl(ctx->fd, RPP_IOCTL_UNMAP_BAR, &ctx->bar2);
+fail_rel:
+	(void)ioctl(ctx->fd, RPP_IOCTL_RELEASE);
+fail:
+	{
+		int saved = errno;
+		if (ctx->efd >= 0)
+			close(ctx->efd);
+		if (ctx->fd >= 0)
+			close(ctx->fd);
+		free(ctx);
+		errno = saved;
+	}
+	return NULL;
+}
+
+void rpp_close(struct rpp_ctx *ctx)
+{
+	if (!ctx)
+		return;
+	if (ctx->ev_registered) {
+		struct rpp_event_reg ev = { .index = RPP_EVENT_MPU_MSG };
+		(void)ioctl(ctx->fd, RPP_IOCTL_UNREG_EVENT, &ev);
+	}
+	if (ctx->efd >= 0)
+		close(ctx->efd);
+	if (ctx->bar2_map)
+		munmap(ctx->bar2_map, ctx->bar2.length);
+	(void)ioctl(ctx->fd, RPP_IOCTL_UNMAP_BAR, &ctx->bar2);
+	(void)ioctl(ctx->fd, RPP_IOCTL_RELEASE);
+	if (ctx->fd >= 0)
+		close(ctx->fd);
+	free(ctx);
+}
+
+int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out)
+{
+	struct rpp_hw_params p;
+
+	if (!ctx || !out) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	out->bar2_phys = ctx->bar2.phys_addr;
+	out->small_bar = ctx->small_bar;
+
+	memset(&p, 0, sizeof(p));
+	p.subcmd = 1;
+	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0)
+		snprintf(out->bdf, sizeof(out->bdf), "%s", p.data.bdf);
+
+	memset(&p, 0, sizeof(p));
+	p.subcmd = 2;
+	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0) {
+		out->bar0_size = p.data.bar_sizes[0];
+		out->bar2_size = p.data.bar_sizes[1];
+		out->bar4_size = p.data.bar_sizes[2];
+	}
+
+	memset(&p, 0, sizeof(p));
+	p.subcmd = 5;
+	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0) {
+		out->ready_flags = (uint32_t)p.data.caps.ready_flags;
+		out->wr_chans = (uint8_t)(p.data.caps.dma_info & 0xffU);
+		out->rd_chans = (uint8_t)((p.data.caps.dma_info >> 8) & 0xffU);
+	}
+
+	memset(&p, 0, sizeof(p));
+	p.subcmd = 6;
+	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0)
+		out->power_state = (uint32_t)p.data.raw[0];
+
+	memset(&p, 0, sizeof(p));
+	p.subcmd = 7;
+	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0)
+		out->freq_param = (uint32_t)p.data.raw[0];
+
+	return 0;
+}
+
+int rpp_set_power(struct rpp_ctx *ctx, uint32_t state)
+{
+	struct rpp_set_param sp;
+
+	if (!ctx) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&sp, 0, sizeof(sp));
+	sp.selector = RPP_PARAM_POWER;
+	sp.arg[0] = state;
+	return ioctl(ctx->fd, RPP_IOCTL_SET_PARAM, &sp);
+}
+
+int rpp_set_freq(struct rpp_ctx *ctx, uint32_t freq_param)
+{
+	struct rpp_set_param sp;
+
+	if (!ctx) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&sp, 0, sizeof(sp));
+	sp.selector = RPP_PARAM_FREQ;
+	sp.arg[0] = freq_param;
+	return ioctl(ctx->fd, RPP_IOCTL_SET_PARAM, &sp);
+}
+
+static int rpp_dma_zc(struct rpp_ctx *ctx, void *host_buf, size_t len,
+		      uint64_t dev_addr, bool is_write)
+{
+	void *aligned = NULL;
+	size_t alloc_len;
+	struct rpp_dma_xfer x = RPP_DMA_XFER_INIT;
+	int rc;
+
+	if (!ctx || !host_buf || len == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	alloc_len = (len + 4095U) & ~4095U;
+	if (posix_memalign(&aligned, 4096, alloc_len) != 0) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (is_write) {
+		memset(aligned, 0, alloc_len);
+		memcpy(aligned, host_buf, len);
+	} else {
+		memset(aligned, 0, alloc_len);
+	}
+
+	x.size = (uint32_t)len;
+	x.host_addr = (uintptr_t)aligned;
+	x.mem_size = alloc_len;
+	x.dev_addr = dev_addr;
+
+	rc = ioctl(ctx->fd, is_write ? RPP_IOCTL_DMA_WRITE_ZC : RPP_IOCTL_DMA_READ_ZC, &x);
+	if (rc == 0 && !is_write)
+		memcpy(host_buf, aligned, len);
+	free(aligned);
+	return rc;
+}
+
+int rpp_dma_write(struct rpp_ctx *ctx, const void *host_buf, size_t len, uint64_t dev_addr)
+{
+	return rpp_dma_zc(ctx, (void *)host_buf, len, dev_addr, true);
+}
+
+int rpp_dma_read(struct rpp_ctx *ctx, void *host_buf, size_t len, uint64_t dev_addr)
+{
+	return rpp_dma_zc(ctx, host_buf, len, dev_addr, false);
+}
+
+int rpp_soc_read32(struct rpp_ctx *ctx, uint64_t dev_addr, uint32_t *out)
+{
+	uint32_t val = 0;
+	if (!out) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (rpp_dma_read(ctx, &val, sizeof(val), dev_addr) < 0)
+		return -1;
+	*out = val;
+	return 0;
+}
+
+int rpp_soc_write32(struct rpp_ctx *ctx, uint64_t dev_addr, uint32_t val)
+{
+	return rpp_dma_write(ctx, &val, sizeof(val), dev_addr);
+}
+
+int rpp_sched_init(struct rpp_ctx *ctx, uint32_t empty_ring_base)
+{
+	uint32_t ctrl, ring_sz;
+
+	if (!ctx) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (rd32(ctx->sched, SCHED_IDLE_MASK) == 0xffffffffU) {
+		errno = ENODEV;
+		return -1;
+	}
+
+	/* Matches dNPULibrary.dll 0x18022a526..0x18022a65d */
+	wr32(ctx->sched, SCHED_IRQ_CFG0, 0);
+	wr32(ctx->sched, SCHED_IRQ_CFG1, 0);
+	wr32(ctx->sched, SCHED_MODE, 6);
+	for (unsigned i = 0; i < 11; i++)
+		wr32(ctx->sched, SCHED_Q_CREDIT(i), 0x10);
+
+	ctrl = rd32(ctx->sched, SCHED_CTRL);
+	ring_sz = ctrl & SCHED_CTRL_RING_MASK;
+	if (!ring_sz)
+		ring_sz = 0x00100000U;
+	wr32(ctx->sched, SCHED_CTRL, ring_sz | SCHED_CTRL_RING_EN);
+
+	for (unsigned q = 0; q < RPP_NUM_QUEUES; q++) {
+		uint32_t qaddr = empty_ring_base + q * RPP_SUBQ_EMPTY_STRIDE;
+		wr32(ctx->sched, Q_HEAD_BASE(q), qaddr);
+		wr32(ctx->sched, Q_TAIL(q), qaddr);
+		wr32(ctx->sched, Q_START(q), 1);
+	}
+	return 0;
+}
+
+int rpp_sched_reset_event(struct rpp_ctx *ctx, uint16_t event_id)
+{
+	if (!ctx) {
+		errno = EINVAL;
+		return -1;
+	}
+	wr32(ctx->sched, SCHED_EVENT_RESET, SCHED_EVENT_RESET_BIT | (event_id & 0xfffU));
+	return 0;
+}
+
+int rpp_sched_status(struct rpp_ctx *ctx, struct rpp_sched_snapshot *out)
+{
+	uint32_t idle_mask;
+
+	if (!ctx || !out) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	idle_mask = rd32(ctx->sched, SCHED_IDLE_MASK);
+	if (idle_mask == 0xffffffffU) {
+		errno = ENODEV;
+		return -1;
+	}
+
+	out->ctrl = rd32(ctx->sched, SCHED_CTRL);
+	out->idle_mask = idle_mask;
+	out->sync = rd32(ctx->sched, SCHED_EVENT_RESET);
+	out->cfg0 = rd32(ctx->sched, SCHED_CFG0);
+	out->cfg1 = rd32(ctx->sched, SCHED_CFG1);
+	for (unsigned i = 0; i < 4; i++)
+		out->irq_stat[i] = rd32(ctx->sched, SCHED_IRQ_STAT(i));
+	out->comp_ack = rd32(ctx->sched, COMP_ACK);
+	out->comp_status = rd32(ctx->sched, COMP_STATUS);
+	out->comp_payload_off = rd32(ctx->sched, COMP_PAYLOAD_OFF);
+	out->comp_ctrl = rd32(ctx->sched, COMP_CTRL);
+
+	for (unsigned q = 0; q < RPP_NUM_QUEUES; q++) {
+		out->q[q].head_base = rd32(ctx->sched, Q_HEAD_BASE(q));
+		out->q[q].cur_head = rd32(ctx->sched, Q_CUR_HEAD(q));
+		out->q[q].tail = rd32(ctx->sched, Q_TAIL(q));
+		out->q[q].status = rd32(ctx->sched, Q_UPDATE(q));
+		out->q[q].cfg = rd32(ctx->sched, Q_CFG(q));
+		out->q[q].idle = ((idle_mask >> q) & 1U) != 0;
+	}
+
+	uint32_t core = 0, cdma = 0;
+	if (rpp_soc_read32(ctx, RPP_SOC_CORE_BUSY_REG, &core) == 0 &&
+	    rpp_soc_read32(ctx, RPP_SOC_CDMA_IDLE_REG, &cdma) == 0) {
+		out->core_busy = core & 0x3U;
+		out->cdma_idle = cdma & 0xffU;
+		out->soc_valid = true;
+	}
+	return 0;
+}
+
+void rpp_sche_desc_build(struct rpp_sche_desc *desc, uint16_t graph_id,
+			 const struct rpp_subq_entry subq[4], bool want_irq)
+{
+	memset(desc, 0, sizeof(*desc));
+	desc->start_word = ((uint32_t)(graph_id & 0xfffU) << 8) | 0x01U;
+	desc->end_word = ((uint32_t)(graph_id & 0xfffU) << 8) | (want_irq ? 0x22U : 0x02U);
+
+	for (unsigned k = 0; k < 4; k++) {
+		unsigned q = subq[k].queue;
+		desc->subq[k].opcode = RPP_SCHE_CMD_MAGIC;
+		desc->subq[k].head_addr = subq[k].head_addr;
+		desc->subq[k].head_reg = RPP_SCHED_DEV_BASE + Q_HEAD_BASE(q);
+		desc->subq[k].tail_addr = subq[k].tail_addr;
+		desc->subq[k].tail_reg = RPP_SCHED_DEV_BASE + Q_TAIL(q);
+		desc->subq[k].kick_val = 1;
+		desc->subq[k].kick_reg = RPP_SCHED_DEV_BASE + Q_START(q);
+	}
+}
+
+int rpp_sched_exec(struct rpp_ctx *ctx, const struct rpp_sche_desc *desc,
+		   uint32_t ddr_addr, int timeout_ms, struct rpp_exec_result *res)
+{
+	struct rpp_msg msg;
+	uint32_t desc_end = ddr_addr + RPP_SCHE_DESC_SIZE;
+	uint32_t expect_comp_off = ddr_addr + 0xA0U;
+	uint16_t end_id = (uint16_t)((desc->end_word >> 8) & 0xfffU);
+	bool want_irq = (desc->end_word & 0x20U) != 0;
+
+	if (!ctx || !desc) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (rpp_dma_write(ctx, desc, sizeof(*desc), ddr_addr) < 0)
+		return -1;
+	if (rd32(ctx->sched, SCHED_IDLE_MASK) == 0xffffffffU) {
+		errno = ENODEV;
+		return -1;
+	}
+
+	while (ioctl(ctx->fd, RPP_IOCTL_GET_MSG, &msg) == 0)
+		;
+
+	rpp_sched_reset_event(ctx, end_id);
+
+	uint64_t t0 = now_us();
+
+	/* Step A: arm Queue 1 at ddr_addr */
+	wr32(ctx->sched, Q_HEAD_BASE(1), ddr_addr);
+	wr32(ctx->sched, Q_TAIL(1), ddr_addr);
+	wr32(ctx->sched, Q_START(1), 1);
+
+	/* Step B: advance tail to desc_end & kick */
+	uint32_t cur_before = rd32(ctx->sched, Q_CUR_HEAD(1));
+	wr32(ctx->sched, Q_TAIL(1), desc_end);
+	wr32(ctx->sched, Q_UPDATE(1), 1);
+
+	uint64_t deadline = t0 + (uint64_t)(timeout_ms > 0 ? timeout_ms : 2000) * 1000ULL;
+	bool got_irq = false, cur_done = false, comp_latched = false;
+
+	while (now_us() < deadline) {
+		uint32_t cur = rd32(ctx->sched, Q_CUR_HEAD(1));
+		uint32_t idle = rd32(ctx->sched, SCHED_IDLE_MASK);
+		uint32_t comp_st = rd32(ctx->sched, COMP_STATUS);
+		uint32_t comp_off = rd32(ctx->sched, COMP_PAYLOAD_OFF);
+
+		if (cur == desc_end && ((idle >> 1) & 1U))
+			cur_done = true;
+		if (comp_st != 0 && comp_off == expect_comp_off)
+			comp_latched = true;
+
+		if (ctx->ev_registered) {
+			struct pollfd pfd = { .fd = ctx->efd, .events = POLLIN };
+			if (poll(&pfd, 1, (cur_done || comp_latched) ? 1 : 0) > 0) {
+				uint64_t cnt;
+				if (read(ctx->efd, &cnt, sizeof(cnt)) == sizeof(cnt))
+					got_irq = true;
+			}
+		}
+
+		if (got_irq || (cur_done && (!want_irq || comp_latched)))
+			break;
+		usleep(50);
+	}
+
+	uint64_t dt_us = now_us() - t0;
+	uint32_t cur_after = rd32(ctx->sched, Q_CUR_HEAD(1));
+	uint32_t idle_after = rd32(ctx->sched, SCHED_IDLE_MASK);
+	uint32_t comp_st_after = rd32(ctx->sched, COMP_STATUS);
+	uint32_t comp_off_after = rd32(ctx->sched, COMP_PAYLOAD_OFF);
+
+	if (comp_latched && !got_irq)
+		wr32(ctx->sched, COMP_ACK, 1);
+
+	if (res) {
+		res->elapsed_us = dt_us;
+		res->cur_head_before = cur_before;
+		res->cur_head_after = cur_after;
+		res->idle_mask = idle_after & 0x3ffU;
+		res->comp_status = comp_st_after;
+		res->comp_payload_off = comp_off_after;
+		res->got_irq = got_irq;
+		res->completed = cur_done || got_irq;
+	}
+	return (cur_done || got_irq) ? 0 : -1;
+}

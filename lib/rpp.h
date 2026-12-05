@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * librpp - Linux Userspace Runtime Library for AzurEngine / AzureBlade NPU
+ *
+ * Wraps /dev/rppN ioctls (driver/rpp_uapi.h) and the BAR2 hardware scheduler
+ * ABI (HARDWARE_INTERFACE.md §20-§21) into a clean C API.
+ */
+#ifndef _LIBRPP_H_
+#define _LIBRPP_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RPP_NUM_QUEUES		10
+#define RPP_SCHE_DESC_SIZE	0xC0U
+#define RPP_SCHE_CMD_MAGIC	0xfff1c105U
+
+/* Opcode 5 power states (firmware.bin 0x109dfc / 0x109cba) */
+#define RPP_POWER_ACTIVE	0U	/* awake, clocks ON */
+#define RPP_POWER_SLEEP		1U	/* low-power, clocks OFF */
+
+/* 40-bit SoC status register addresses */
+#define RPP_SOC_CDMA_IDLE_REG	0x1003000004ULL	/* [7:0] 1=idle, 0=busy */
+#define RPP_SOC_CORE_BUSY_REG	0x1003004000ULL	/* [1:0] 1=busy, 0=idle */
+
+struct rpp_ctx;
+
+struct rpp_dev_info {
+	char bdf[64];
+	uint64_t bar0_size;
+	uint64_t bar2_size;
+	uint64_t bar4_size;
+	uint64_t bar2_phys;
+	uint32_t ready_flags;
+	uint8_t wr_chans;
+	uint8_t rd_chans;
+	bool small_bar;
+	uint32_t power_state;
+	uint32_t freq_param;
+};
+
+struct rpp_queue_state {
+	uint32_t head_base;
+	uint32_t cur_head;
+	uint32_t tail;
+	uint32_t status;
+	uint32_t cfg;
+	bool idle;
+};
+
+struct rpp_sched_snapshot {
+	uint32_t ctrl;
+	uint32_t idle_mask;
+	uint32_t sync;
+	uint32_t cfg0;
+	uint32_t cfg1;
+	uint32_t irq_stat[4];
+	uint32_t comp_ack;
+	uint32_t comp_status;
+	uint32_t comp_payload_off;
+	uint32_t comp_ctrl;
+	uint32_t core_busy;	/* [1:0] 0=idle */
+	uint32_t cdma_idle;	/* [7:0] 0xff=all idle */
+	bool soc_valid;
+	struct rpp_queue_state q[RPP_NUM_QUEUES];
+};
+
+struct rpp_subq_cmd {
+	uint32_t opcode;	/* RPP_SCHE_CMD_MAGIC (0xfff1c105) */
+	uint32_t zero;
+	uint32_t head_addr;
+	uint32_t head_reg;	/* 0x02080000 + q*4 */
+	uint32_t tail_addr;
+	uint32_t tail_reg;	/* 0x02080060 + q*4 */
+	uint32_t kick_val;	/* 1 */
+	uint32_t kick_reg;	/* 0x02080090 + q*4 */
+};
+
+struct rpp_sche_desc {
+	uint32_t start_word;		/* +0x00: (graph_id << 8) | 0x01 */
+	uint32_t pad0[7];		/* +0x04..+0x1F */
+	struct rpp_subq_cmd subq[4];	/* +0x20..+0x9F */
+	uint32_t end_word;		/* +0xA0: (end_id << 8) | (irq ? 0x22 : 0x02) */
+	uint32_t pad1[7];		/* +0xA4..+0xBF */
+};
+
+struct rpp_subq_entry {
+	uint8_t queue;		/* 0..9 */
+	uint32_t head_addr;	/* DDR start address */
+	uint32_t tail_addr;	/* DDR exclusive end address */
+};
+
+struct rpp_exec_result {
+	uint64_t elapsed_us;
+	uint32_t cur_head_before;
+	uint32_t cur_head_after;
+	uint32_t idle_mask;
+	uint32_t comp_status;
+	uint32_t comp_payload_off;
+	bool got_irq;
+	bool completed;
+};
+
+/* Lifecycle */
+struct rpp_ctx *rpp_open(const char *dev_path);
+void rpp_close(struct rpp_ctx *ctx);
+int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out);
+
+/* Power & frequency */
+int rpp_set_power(struct rpp_ctx *ctx, uint32_t state);
+int rpp_set_freq(struct rpp_ctx *ctx, uint32_t freq_param);
+
+/* Zero-copy eDMA & 40-bit SoC register access */
+int rpp_dma_write(struct rpp_ctx *ctx, const void *host_buf, size_t len, uint64_t dev_addr);
+int rpp_dma_read(struct rpp_ctx *ctx, void *host_buf, size_t len, uint64_t dev_addr);
+int rpp_soc_read32(struct rpp_ctx *ctx, uint64_t dev_addr, uint32_t *out);
+int rpp_soc_write32(struct rpp_ctx *ctx, uint64_t dev_addr, uint32_t val);
+
+/* Hardware scheduler & Queue 1 submission */
+int rpp_sched_init(struct rpp_ctx *ctx, uint32_t empty_ring_base);
+int rpp_sched_reset_event(struct rpp_ctx *ctx, uint16_t event_id);
+int rpp_sched_status(struct rpp_ctx *ctx, struct rpp_sched_snapshot *out);
+void rpp_sche_desc_build(struct rpp_sche_desc *desc, uint16_t graph_id,
+			 const struct rpp_subq_entry subq[4], bool want_irq);
+int rpp_sched_exec(struct rpp_ctx *ctx, const struct rpp_sche_desc *desc,
+		   uint32_t ddr_addr, int timeout_ms, struct rpp_exec_result *res);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _LIBRPP_H_ */
