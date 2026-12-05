@@ -114,7 +114,7 @@ struct rpp_msg {
 };
 
 /* 0x914: settings (FUN_14001fd1c), 0x88 bytes */
-#define RPP_PARAM_POWER		0x10000	/* arg[0]: 0 = low power, 1 = active */
+#define RPP_PARAM_POWER		0x10000	/* arg[0]: 0 = active/wake, 1 = low power/sleep */
 #define RPP_PARAM_FREQ		0x20000	/* arg[0]: work mode / freq selector */
 #define RPP_PARAM_IDLE		0x30000	/* arg[0]: 0 = forbid idle, 1 = allow */
 #define RPP_PARAM_NOP		0x7fff0000

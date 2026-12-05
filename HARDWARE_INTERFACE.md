@@ -892,10 +892,10 @@ stateDiagram-v2
     BootloaderWait --> Booting: Host DMAs config.bin + firmware.bin (ICCM 0x1010100000), writes 0xBEEF
     Booting --> Online: MPU init done (LPDDR 4ch + CRG + WDT), writes 0xABCD (~10-60 ms)
     Booting --> Fault: Timeout / MPU error @ 0x101004FFD4
-    Online --> PowerLow: 0xabcd4405 arg=0 (clock/power gate)
-    PowerLow --> Online: 0xabcd4405 arg=1 (wake)
-    PowerLow --> DVFS: 0xabcd4406 (PLL/VDD change, requires power=0 bracket)
-    DVFS --> PowerLow: Ack @ cmd_base+0x38
+    Online --> PowerLow: 0xabcd4405 arg=1 (0x109cba: clock/power gate OFF)
+    PowerLow --> Online: 0xabcd4405 arg=0 (0x109dfc: wake, clocks ON 0x01ff01ff)
+    Online --> DVFS: 0xabcd4406 (PLL/VDD change, requires awake/arg=0; dropped if arg=1)
+    DVFS --> Online: Ack @ cmd_base+0x38
     Online --> Alert: MSI Vec 10 (PVT temp/voltage) / Hang Monitor (0x10a270)
     Alert --> Online: rpp_note_irq() decode & clear
     Online --> ColdReset: Host reload sees 0xABCD (skip upload) or PCIe FLR

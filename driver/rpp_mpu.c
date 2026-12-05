@@ -260,7 +260,11 @@ int rpp_mpu_set_freq(struct rpp_dev *rdev, u32 param)
 	rpp_xfer_lock_all(rdev);
 	saved = rdev->power_state;
 	if (ver >= FREQ_ENCODE_MIN_VER && saved) {
-		/* FUN_14000bcd4: drop to low power around the change */
+		/*
+		 * firmware.bin 0x10d018 drops opcode 6 while mpu_ctx+0x210 == 1
+		 * (low-power/sleep). Wake to active (0) around the change, then
+		 * restore saved low-power state (1).
+		 */
 		ret = set_power_locked(rdev, 0);
 		if (!ret) {
 			usleep_range(10, 20);
@@ -358,6 +362,10 @@ void rpp_mpu_post_boot(struct rpp_dev *rdev)
 	dev_info(rdev->dev, "MPU version block: %*ph\n", 16, rdev->version_info);
 
 	if (first) {
+		/*
+		 * Firmware boots awake (mpu_ctx+0x210 == 0, clocks ON).
+		 * Note: opcode 5 arg 0 = active/wake (0x109dfc), arg 1 = sleep (0x109cba).
+		 */
 		rdev->power_state = 0;
 		rdev->power_req = 0;
 		rdev->freq_val = 0x1e;
@@ -370,12 +378,10 @@ void rpp_mpu_post_boot(struct rpp_dev *rdev)
 		u32 want = rdev->power_state;
 
 		rdev->power_state = 0;
-		ret = rpp_mpu_set_power(rdev, want ? 1 : rdev->power_req);
-		if (!ret)
-			ret = rpp_mpu_set_freq(rdev, rdev->freq_param);
+		ret = rpp_mpu_set_freq(rdev, rdev->freq_param);
+		if (!ret && want)
+			ret = rpp_mpu_set_power(rdev, want);
 	}
-	if (!ret)
-		ret = rpp_mpu_set_power(rdev, 1);
 	dev_info(rdev->dev, "MPU runtime: power %u freq param %#x value %#x (%d)\n",
 		 rdev->power_state, rdev->freq_param, rdev->freq_val, ret);
 }
@@ -579,13 +585,13 @@ long rpp_ioctl_release(struct rpp_dev *rdev)
 	return rpp_mpu_set_power(rdev, rdev->power_req);
 }
 
-/* FUN_14001f778 (0x916): wake the MPU before use */
+/* FUN_14001f778 (0x916): wake the MPU before use (opcode 5 arg 0 = active) */
 long rpp_ioctl_acquire(struct rpp_dev *rdev)
 {
 	rdev->acquired = true;
 	if (!rdev->fw_loaded || rdev->ev_users || !(mpu_cmds & CMD_POWER))
 		return 0;
-	return rpp_mpu_set_power(rdev, 1);
+	return rpp_mpu_set_power(rdev, 0);
 }
 
 /* FUN_14001fbe0 (0x90e) */

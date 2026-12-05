@@ -204,20 +204,21 @@ int main(int argc, char *argv[])
 			printf("[+] MPU mailbox disabled (mpu_cmds=0): power/freq commands skipped\n");
 			goto power_done;
 		}
-		sp.arg[0] = 0;
-		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
-			ok = 0, printf("[-] SET_PARAM power=0: %s\n", strerror(errno));
-		p6.subcmd = 6;
-		ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6);
-		if (p6.data.raw[0] != 0)
-			ok = 0, printf("[-] power state after =0 is %llu\n", p6.data.raw[0]);
+		/* opcode 5: 1 = low-power/sleep (0x109cba), 0 = active/wake (0x109dfc) */
 		sp.arg[0] = 1;
 		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
-			ok = 0, printf("[-] SET_PARAM power=1: %s\n", strerror(errno));
+			ok = 0, printf("[-] SET_PARAM power=1 (sleep): %s\n", strerror(errno));
 		p6.subcmd = 6;
 		ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6);
 		if (p6.data.raw[0] != 1)
 			ok = 0, printf("[-] power state after =1 is %llu\n", p6.data.raw[0]);
+		sp.arg[0] = 0;
+		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
+			ok = 0, printf("[-] SET_PARAM power=0 (wake): %s\n", strerror(errno));
+		p6.subcmd = 6;
+		ioctl(fd, RPP_IOCTL_GET_HW_PARAM, &p6);
+		if (p6.data.raw[0] != 0)
+			ok = 0, printf("[-] power state after =0 is %llu\n", p6.data.raw[0]);
 		sp.selector = RPP_PARAM_FREQ;
 		sp.arg[0] = p7.data.raw[0];
 		if (ioctl(fd, RPP_IOCTL_SET_PARAM, &sp))
