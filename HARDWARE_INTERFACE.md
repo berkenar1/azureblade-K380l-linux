@@ -1002,8 +1002,8 @@ struct rpp_graph_section_hdr {
 | `content_type & 0xff7ffff0` | Section | Loader Action |
 |---|---|---|
 | `0x00000800` | Metadata / skip | Advance past payload |
-| `0x00001000` | Input tensor header | Parse input tensor name/shape/offset |
-| `0x00002000` | Output tensor header | Parse output tensor name/shape/offset |
+| `0x00001000` | Input tensor header | Array of 288-byte (`0x120`) `rpp_tensor_desc` records (`name[256]`, `meta[4]`, `u64 dev_addr @ +0x110`, `u32 byte_size @ +0x118`, `u32 flags @ +0x11c`; `0x180229050`) |
+| `0x00002000` | Output tensor header | Same 288-byte (`0x120`) `rpp_tensor_desc` record array |
 | `0x00004000` | Queue map entry (12 B) | `{ u32 queue_id (0..9), u32 qsize, u32 qbase }` — registers up to 4 sub-queues for master `sche_desc` |
 | `0x00010000` | `g_cdma_data_module%03d.bin` | DMA weights / constant tensors to `dev_addr` |
 | `0x00010080` / `0x00020080` | Dynamic I/O / ext | Dynamic tensor descriptors |

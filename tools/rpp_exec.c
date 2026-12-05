@@ -92,11 +92,37 @@ static int run_tlv_test(struct rpp_ctx *ctx, uint32_t ddr_base, bool want_irq, i
 	 *   2. RPP_SEC_QUEUE_MAP (0x04000): Q2 -> head=ddr_base+0x1000, size=64 B
 	 *   3. RPP_SEC_SCHE_DESC (0x200000): 64 B Q2 descriptor -> DDR ddr_base+0x1000
 	 */
-	uint8_t blob[512];
+	uint8_t blob[1024];
 	size_t pos = 0;
 	uint32_t q2_ddr = ddr_base + 0x1000U;
 	uint32_t data_ddr = ddr_base + 0x2000U;
+	uint32_t io_ddr = ddr_base + 0x3000U;
 	uint32_t empty_ring = ddr_base + 0x4000U;
+
+	struct rpp_tensor_desc tin, tout;
+	memset(&tin, 0, sizeof(tin));
+	snprintf(tin.name, sizeof(tin.name), "input_0");
+	tin.dev_addr = io_ddr;
+	tin.byte_size = 64;
+	struct rpp_graph_section_hdr hin = {
+		.content_type = RPP_SEC_IO_INPUT | 0x8U,
+		.length = sizeof(tin),
+		.dev_addr = 0,
+	};
+	memcpy(blob + pos, &hin, sizeof(hin)); pos += sizeof(hin);
+	memcpy(blob + pos, &tin, sizeof(tin)); pos += sizeof(tin);
+
+	memset(&tout, 0, sizeof(tout));
+	snprintf(tout.name, sizeof(tout.name), "output_0");
+	tout.dev_addr = io_ddr;
+	tout.byte_size = 64;
+	struct rpp_graph_section_hdr hout = {
+		.content_type = RPP_SEC_IO_OUTPUT | 0x8U,
+		.length = sizeof(tout),
+		.dev_addr = 0,
+	};
+	memcpy(blob + pos, &hout, sizeof(hout)); pos += sizeof(hout);
+	memcpy(blob + pos, &tout, sizeof(tout)); pos += sizeof(tout);
 
 	uint32_t pat[16];
 	for (unsigned i = 0; i < 16; i++)
@@ -136,9 +162,23 @@ static int run_tlv_test(struct rpp_ctx *ctx, uint32_t ddr_base, bool want_irq, i
 		perror("rpp_graph_load");
 		return 1;
 	}
-	printf("[tlv-test] loaded %u sections (%" PRIu64 " B DMA), subq=%u, events=%u/%u\n",
+	printf("[tlv-test] loaded %u sections (%" PRIu64 " B DMA), subq=%u, io=%u/%u, events=%u/%u\n",
 	       g.sections_loaded, g.total_dma_bytes, g.num_subq,
-	       g.start_event_id, g.end_event_id);
+	       g.num_inputs, g.num_outputs, g.start_event_id, g.end_event_id);
+
+	/* Test named tensor I/O (rpp_graph_set_input -> rpp_graph_get_output) */
+	uint32_t io_in[16], io_out[16];
+	for (unsigned i = 0; i < 16; i++)
+		io_in[i] = 0x13370000U | i;
+	memset(io_out, 0, sizeof(io_out));
+	if (rpp_graph_set_input(ctx, &g, "input_0", io_in, sizeof(io_in)) < 0 ||
+	    rpp_graph_get_output(ctx, &g, "output_0", io_out, sizeof(io_out)) < 0 ||
+	    memcmp(io_in, io_out, sizeof(io_in)) != 0) {
+		fprintf(stderr, "[tlv-test] tensor I/O round-trip failed!\n");
+		return 1;
+	}
+	printf("[tlv-test] tensor I/O 'input_0'->'output_0' @ 0x%08x OK (0x%08x..0x%08x)\n",
+	       io_ddr, io_out[0], io_out[15]);
 
 	/* Read back CDMA_DATA section to verify TLV DMA placement */
 	uint32_t rb[16];

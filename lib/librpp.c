@@ -52,6 +52,7 @@
 
 _Static_assert(sizeof(struct rpp_subq_cmd) == 0x20, "rpp_subq_cmd size");
 _Static_assert(sizeof(struct rpp_sche_desc) == RPP_SCHE_DESC_SIZE, "rpp_sche_desc size");
+_Static_assert(sizeof(struct rpp_tensor_desc) == RPP_TENSOR_DESC_SIZE, "rpp_tensor_desc size");
 
 struct rpp_ctx {
 	int fd;
@@ -185,6 +186,7 @@ int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out)
 	}
 	memset(out, 0, sizeof(*out));
 	out->bar2_phys = ctx->bar2.phys_addr;
+	out->bar2_size = ctx->bar2.length;
 	out->small_bar = ctx->small_bar;
 
 	memset(&p, 0, sizeof(p));
@@ -193,10 +195,11 @@ int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out)
 		snprintf(out->bdf, sizeof(out->bdf), "%s", p.data.bdf);
 
 	memset(&p, 0, sizeof(p));
-	p.subcmd = 2;
+	p.subcmd = 4;
 	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0) {
 		out->bar0_size = p.data.bar_sizes[0];
-		out->bar2_size = p.data.bar_sizes[2];
+		if (p.data.bar_sizes[2])
+			out->bar2_size = p.data.bar_sizes[2];
 		out->bar4_size = p.data.bar_sizes[4];
 	}
 
@@ -580,9 +583,27 @@ int rpp_graph_load(struct rpp_ctx *ctx, const void *blob, size_t blob_len,
 				}
 			}
 			break;
-		case RPP_SEC_META:
 		case RPP_SEC_IO_INPUT:
-		case RPP_SEC_IO_OUTPUT:
+		case RPP_SEC_IO_OUTPUT: {
+			unsigned n = hdr.length / RPP_TENSOR_DESC_SIZE;
+			struct rpp_tensor_desc *dst = (type == RPP_SEC_IO_INPUT) ?
+						      out->inputs : out->outputs;
+			unsigned *cnt = (type == RPP_SEC_IO_INPUT) ?
+					&out->num_inputs : &out->num_outputs;
+
+			for (unsigned i = 0; i < n && *cnt < RPP_MAX_TENSORS; i++) {
+				struct rpp_tensor_desc td;
+				memcpy(&td, payload + (size_t)i * RPP_TENSOR_DESC_SIZE, sizeof(td));
+				td.name[sizeof(td.name) - 1] = '\0';
+				if (td.dev_addr + td.byte_size > 0x200000000ULL) {
+					errno = ERANGE;
+					return -1;
+				}
+				dst[(*cnt)++] = td;
+			}
+			break;
+		}
+		case RPP_SEC_META:
 		case 0x00010080U:
 		case 0x00020080U:
 			break;
@@ -620,4 +641,47 @@ int rpp_graph_exec(struct rpp_ctx *ctx, const struct rpp_graph *g,
 	rpp_sche_desc_build(&desc, g->end_event_id, subq, want_irq);
 	desc.start_word = ((uint32_t)(g->start_event_id & 0xfffU) << 8) | 0x01U;
 	return rpp_sched_exec(ctx, &desc, desc_ddr_addr, timeout_ms, res);
+}
+
+static const struct rpp_tensor_desc *find_tensor(const struct rpp_tensor_desc *arr,
+						 unsigned n, const char *name)
+{
+	if (!arr || !name)
+		return NULL;
+	for (unsigned i = 0; i < n; i++)
+		if (strcmp(arr[i].name, name) == 0)
+			return &arr[i];
+	return NULL;
+}
+
+const struct rpp_tensor_desc *rpp_graph_find_input(const struct rpp_graph *g, const char *name)
+{
+	return g ? find_tensor(g->inputs, g->num_inputs, name) : NULL;
+}
+
+const struct rpp_tensor_desc *rpp_graph_find_output(const struct rpp_graph *g, const char *name)
+{
+	return g ? find_tensor(g->outputs, g->num_outputs, name) : NULL;
+}
+
+int rpp_graph_set_input(struct rpp_ctx *ctx, const struct rpp_graph *g,
+			const char *name, const void *data, size_t len)
+{
+	const struct rpp_tensor_desc *t = rpp_graph_find_input(g, name);
+	if (!t || !data || len == 0 || len > t->byte_size) {
+		errno = t ? EINVAL : ENOENT;
+		return -1;
+	}
+	return rpp_dma_write(ctx, data, len, t->dev_addr);
+}
+
+int rpp_graph_get_output(struct rpp_ctx *ctx, const struct rpp_graph *g,
+			 const char *name, void *out, size_t len)
+{
+	const struct rpp_tensor_desc *t = rpp_graph_find_output(g, name);
+	if (!t || !out || len == 0 || len > t->byte_size) {
+		errno = t ? EINVAL : ENOENT;
+		return -1;
+	}
+	return rpp_dma_read(ctx, out, len, t->dev_addr);
 }

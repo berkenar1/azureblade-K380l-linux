@@ -142,10 +142,21 @@ int rpp_sched_exec(struct rpp_ctx *ctx, const struct rpp_sche_desc *desc,
 #define RPP_SEC_KERN_FUNC	0x00100000U
 #define RPP_SEC_SCHE_DESC	0x00200000U
 
+#define RPP_MAX_TENSORS		32
+#define RPP_TENSOR_DESC_SIZE	0x120U	/* 288 bytes (dNPULibrary.dll 0x180229050) */
+
 struct rpp_graph_section_hdr {
 	uint32_t content_type;
 	uint32_t length;
 	uint64_t dev_addr;
+};
+
+struct rpp_tensor_desc {
+	char name[256];		/* +0x000: NUL-terminated tensor name */
+	uint32_t meta[4];	/* +0x100: shape / dtype metadata */
+	uint64_t dev_addr;	/* +0x110: device LPDDR address (< 8 GiB) */
+	uint32_t byte_size;	/* +0x118: tensor byte size */
+	uint32_t flags;		/* +0x11C: flags / reserved */
 };
 
 struct rpp_graph {
@@ -155,11 +166,21 @@ struct rpp_graph {
 	uint16_t end_event_id;
 	unsigned sections_loaded;
 	uint64_t total_dma_bytes;
+	struct rpp_tensor_desc inputs[RPP_MAX_TENSORS];
+	unsigned num_inputs;
+	struct rpp_tensor_desc outputs[RPP_MAX_TENSORS];
+	unsigned num_outputs;
 };
 
-/* Compiled graph TLV loader & executor */
+/* Compiled graph TLV loader, tensor I/O & executor */
 int rpp_graph_load(struct rpp_ctx *ctx, const void *blob, size_t blob_len,
 		   struct rpp_graph *out);
+const struct rpp_tensor_desc *rpp_graph_find_input(const struct rpp_graph *g, const char *name);
+const struct rpp_tensor_desc *rpp_graph_find_output(const struct rpp_graph *g, const char *name);
+int rpp_graph_set_input(struct rpp_ctx *ctx, const struct rpp_graph *g,
+			const char *name, const void *data, size_t len);
+int rpp_graph_get_output(struct rpp_ctx *ctx, const struct rpp_graph *g,
+			 const char *name, void *out, size_t len);
 int rpp_graph_exec(struct rpp_ctx *ctx, const struct rpp_graph *g,
 		   uint32_t desc_ddr_addr, uint32_t empty_ring_base,
 		   bool want_irq, int timeout_ms, struct rpp_exec_result *res);
