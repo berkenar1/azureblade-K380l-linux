@@ -172,6 +172,17 @@ struct rpp_graph {
 	unsigned num_outputs;
 };
 
+/* Simple aligned device LPDDR arena allocator */
+struct rpp_arena {
+	uint64_t base;
+	uint64_t size;
+	uint64_t cursor;
+};
+
+void rpp_arena_init(struct rpp_arena *a, uint64_t base, uint64_t size);
+uint64_t rpp_arena_alloc(struct rpp_arena *a, size_t len, size_t align);
+void rpp_arena_reset(struct rpp_arena *a);
+
 /* Compiled graph TLV loader, tensor I/O & executor */
 int rpp_graph_load(struct rpp_ctx *ctx, const void *blob, size_t blob_len,
 		   struct rpp_graph *out);

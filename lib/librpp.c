@@ -685,3 +685,35 @@ int rpp_graph_get_output(struct rpp_ctx *ctx, const struct rpp_graph *g,
 	}
 	return rpp_dma_read(ctx, out, len, t->dev_addr);
 }
+
+void rpp_arena_init(struct rpp_arena *a, uint64_t base, uint64_t size)
+{
+	if (!a)
+		return;
+	a->base = base;
+	a->size = size;
+	a->cursor = 0;
+}
+
+uint64_t rpp_arena_alloc(struct rpp_arena *a, size_t len, size_t align)
+{
+	uint64_t mask, aligned, end;
+
+	if (!a || len == 0)
+		return 0;
+	if (align == 0 || (align & (align - 1)) != 0)
+		align = 64;
+	mask = (uint64_t)align - 1ULL;
+	aligned = (a->base + a->cursor + mask) & ~mask;
+	end = aligned + (uint64_t)len;
+	if (end < aligned || end > a->base + a->size)
+		return 0;
+	a->cursor = end - a->base;
+	return aligned;
+}
+
+void rpp_arena_reset(struct rpp_arena *a)
+{
+	if (a)
+		a->cursor = 0;
+}
