@@ -78,16 +78,147 @@ static void usage(const char *prog)
 		"  --timeout <ms>  Completion timeout in ms (default: 2000)\n"
 		"  --subq <q:file> Load sub-queue binary into slot (up to 4, q=2..9)\n"
 		"  --subq-test     Run built-in Q1 -> Q2 hardware dispatch self-test\n"
+		"  --tlv-test      Build & run synthetic RPP TLV graph via rpp_graph_load/exec\n"
+		"  --graph <file>  Load and execute a compiled RPP TLV graph file\n"
 		"  --dry-run       Build & dump sche_desc without opening /dev/rpp0\n",
 		prog);
+}
+
+static int run_tlv_test(struct rpp_ctx *ctx, uint32_t ddr_base, bool want_irq, int timeout_ms)
+{
+	/*
+	 * Build a synthetic 3-section RPP TLV graph container in memory:
+	 *   1. RPP_SEC_CDMA_DATA (0x10000): 64 B test pattern -> DDR ddr_base+0x2000
+	 *   2. RPP_SEC_QUEUE_MAP (0x04000): Q2 -> head=ddr_base+0x1000, size=64 B
+	 *   3. RPP_SEC_SCHE_DESC (0x200000): 64 B Q2 descriptor -> DDR ddr_base+0x1000
+	 */
+	uint8_t blob[512];
+	size_t pos = 0;
+	uint32_t q2_ddr = ddr_base + 0x1000U;
+	uint32_t data_ddr = ddr_base + 0x2000U;
+	uint32_t empty_ring = ddr_base + 0x4000U;
+
+	uint32_t pat[16];
+	for (unsigned i = 0; i < 16; i++)
+		pat[i] = 0xa55a0000U | i;
+
+	struct rpp_graph_section_hdr h1 = {
+		.content_type = RPP_SEC_CDMA_DATA,
+		.length = sizeof(pat),
+		.dev_addr = data_ddr,
+	};
+	memcpy(blob + pos, &h1, sizeof(h1)); pos += sizeof(h1);
+	memcpy(blob + pos, pat, sizeof(pat)); pos += sizeof(pat);
+
+	uint32_t qmap[3] = { 2U, 64U, q2_ddr };
+	struct rpp_graph_section_hdr h2 = {
+		.content_type = RPP_SEC_QUEUE_MAP,
+		.length = sizeof(qmap),
+		.dev_addr = 0,
+	};
+	memcpy(blob + pos, &h2, sizeof(h2)); pos += sizeof(h2);
+	memcpy(blob + pos, qmap, sizeof(qmap)); pos += sizeof(qmap);
+
+	uint32_t q2_desc[16];
+	memset(q2_desc, 0, sizeof(q2_desc));
+	q2_desc[0] = (3U << 8) | 0x01U;	/* START event 3 */
+	q2_desc[8] = (3U << 8) | 0x02U;	/* END event 3 */
+	struct rpp_graph_section_hdr h3 = {
+		.content_type = RPP_SEC_SCHE_DESC,
+		.length = sizeof(q2_desc),
+		.dev_addr = q2_ddr,
+	};
+	memcpy(blob + pos, &h3, sizeof(h3)); pos += sizeof(h3);
+	memcpy(blob + pos, q2_desc, sizeof(q2_desc)); pos += sizeof(q2_desc);
+
+	struct rpp_graph g;
+	if (rpp_graph_load(ctx, blob, pos, &g) < 0) {
+		perror("rpp_graph_load");
+		return 1;
+	}
+	printf("[tlv-test] loaded %u sections (%" PRIu64 " B DMA), subq=%u, events=%u/%u\n",
+	       g.sections_loaded, g.total_dma_bytes, g.num_subq,
+	       g.start_event_id, g.end_event_id);
+
+	/* Read back CDMA_DATA section to verify TLV DMA placement */
+	uint32_t rb[16];
+	memset(rb, 0, sizeof(rb));
+	if (rpp_dma_read(ctx, rb, sizeof(rb), data_ddr) < 0 || memcmp(rb, pat, sizeof(pat)) != 0) {
+		fprintf(stderr, "[tlv-test] CDMA_DATA readback mismatch!\n");
+		return 1;
+	}
+	printf("[tlv-test] CDMA_DATA readback @ 0x%08x OK (0x%08x..0x%08x)\n",
+	       data_ddr, rb[0], rb[15]);
+
+	if (rpp_sched_init(ctx, empty_ring) < 0) {
+		perror("rpp_sched_init");
+		return 1;
+	}
+	rpp_sched_reset_event(ctx, g.end_event_id);
+
+	struct rpp_exec_result res;
+	int rc = rpp_graph_exec(ctx, &g, ddr_base, empty_ring, want_irq, timeout_ms, &res);
+	printf("[tlv-test] exec after %" PRIu64 " us: cur_head=0x%08x idle=0x%03x "
+	       "comp_status=0x%08x comp_off=0x%08x irq=%d\n",
+	       res.elapsed_us, res.cur_head_after, res.idle_mask,
+	       res.comp_status, res.comp_payload_off, res.got_irq ? 1 : 0);
+	return rc == 0 ? 0 : 1;
+}
+
+static int run_graph_file(struct rpp_ctx *ctx, const char *path, uint32_t ddr_base,
+			  bool want_irq, int timeout_ms)
+{
+	struct stat st;
+	int f = open(path, O_RDONLY);
+	if (f < 0) {
+		perror(path);
+		return 1;
+	}
+	if (fstat(f, &st) < 0 || st.st_size <= 0) {
+		fprintf(stderr, "%s: invalid size\n", path);
+		close(f);
+		return 1;
+	}
+	size_t len = (size_t)st.st_size;
+	void *buf = malloc(len);
+	if (!buf || read(f, buf, len) != (ssize_t)len) {
+		perror("read");
+		free(buf);
+		close(f);
+		return 1;
+	}
+	close(f);
+
+	struct rpp_graph g;
+	int rc = rpp_graph_load(ctx, buf, len, &g);
+	free(buf);
+	if (rc < 0) {
+		perror("rpp_graph_load");
+		return 1;
+	}
+	printf("[graph] %s: loaded %u sections (%" PRIu64 " B DMA), subq=%u, events=%u/%u\n",
+	       path, g.sections_loaded, g.total_dma_bytes, g.num_subq,
+	       g.start_event_id, g.end_event_id);
+
+	uint32_t empty_ring = ddr_base + 0x4000U;
+	if (rpp_sched_init(ctx, empty_ring) < 0) {
+		perror("rpp_sched_init");
+		return 1;
+	}
+	struct rpp_exec_result res;
+	rc = rpp_graph_exec(ctx, &g, ddr_base, empty_ring, want_irq, timeout_ms, &res);
+	printf("[graph] exec after %" PRIu64 " us: cur_head=0x%08x idle=0x%03x comp_status=0x%08x\n",
+	       res.elapsed_us, res.cur_head_after, res.idle_mask, res.comp_status);
+	return rc == 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/rpp0";
+	const char *graph_path = NULL;
 	uint32_t ddr_base = RPP_DEFAULT_DDR_BASE;
 	uint16_t graph_id = 1;
-	bool want_irq = true, dry_run = false, subq_test = false;
+	bool want_irq = true, dry_run = false, subq_test = false, tlv_test = false;
 	int timeout_ms = 2000;
 	struct subq_file_arg fargs[4];
 	unsigned nfargs = 0;
@@ -105,6 +236,10 @@ int main(int argc, char **argv)
 			dry_run = true;
 		} else if (!strcmp(argv[i], "--subq-test")) {
 			subq_test = true;
+		} else if (!strcmp(argv[i], "--tlv-test")) {
+			tlv_test = true;
+		} else if (!strcmp(argv[i], "--graph") && i + 1 < argc) {
+			graph_path = argv[++i];
 		} else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) {
 			timeout_ms = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--subq") && i + 1 < argc) {
@@ -154,6 +289,17 @@ int main(int argc, char **argv)
 	if (!ctx) {
 		perror(dev);
 		return 1;
+	}
+
+	if (tlv_test) {
+		int rc = run_tlv_test(ctx, ddr_base, want_irq, timeout_ms);
+		rpp_close(ctx);
+		return rc;
+	}
+	if (graph_path) {
+		int rc = run_graph_file(ctx, graph_path, ddr_base, want_irq, timeout_ms);
+		rpp_close(ctx);
+		return rc;
 	}
 
 	unsigned filled = 0;

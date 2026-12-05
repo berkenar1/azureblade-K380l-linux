@@ -65,9 +65,9 @@ int main(void)
 			}
 			wait(NULL);
 
-			puts("[init] running /rpp_exec (Queue 1 -> Queue 2 subq-test)");
+			puts("[init] running /rpp_exec (TLV graph loader + Q1 -> Q2 test)");
 			if (fork() == 0) {
-				execl("/rpp_exec", "rpp_exec", "--subq-test", "--timeout", "1000", NULL);
+				execl("/rpp_exec", "rpp_exec", "--tlv-test", "--timeout", "1000", NULL);
 				_exit(1);
 			}
 			wait(NULL);
