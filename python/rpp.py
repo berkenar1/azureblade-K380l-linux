@@ -137,6 +137,15 @@ class RppArena(C.Structure):
     ]
 
 
+class RppRing(C.Structure):
+    _fields_ = [
+        ("base_ddr", C.c_uint32),
+        ("capacity", C.c_uint32),
+        ("next_tid", C.c_uint32),
+        ("armed", C.c_bool),
+    ]
+
+
 def _load_lib(lib_path: str | None = None) -> C.CDLL:
     if lib_path is None:
         here = Path(__file__).resolve().parent.parent / "lib" / "librpp.so"
@@ -177,6 +186,14 @@ def _load_lib(lib_path: str | None = None) -> C.CDLL:
     lib.rpp_arena_alloc.argtypes = [C.POINTER(RppArena), C.c_size_t, C.c_size_t]
     lib.rpp_arena_alloc.restype = C.c_uint64
     lib.rpp_arena_reset.argtypes = [C.POINTER(RppArena)]
+    lib.rpp_ring_init.argtypes = [
+        C.c_void_p, C.POINTER(RppRing), C.c_uint32, C.c_uint32, C.c_uint32,
+    ]
+    lib.rpp_ring_init.restype = C.c_int
+    lib.rpp_ring_submit.argtypes = [
+        C.c_void_p, C.POINTER(RppRing), C.c_void_p, C.c_int, C.POINTER(RppExecResult),
+    ]
+    lib.rpp_ring_submit.restype = C.c_int
     return lib
 
 
@@ -281,4 +298,4 @@ if __name__ == "__main__":
     assert a1 == 0x00100000 and a2 == 0x00101000, (hex(a1), hex(a2))
     lib.rpp_arena_reset(C.byref(arena))
     assert arena.cursor == 0
-    print(f"python/rpp.py ABI self-test PASS (librpp.so loaded, RppTensorDesc={C.sizeof(RppTensorDesc)} B, arena OK)")
+    print(f"python/rpp.py ABI self-test PASS (librpp.so loaded, RppTensorDesc={C.sizeof(RppTensorDesc)} B, RppRing={C.sizeof(RppRing)} B, arena OK)")

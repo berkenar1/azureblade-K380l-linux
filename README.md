@@ -40,15 +40,19 @@ Detailed reverse-engineered register maps, 5 verified hardware/runtime state mac
 │   ├── rpp_sim.c           # Software-simulated card (faux_device) for hardware-free testing
 │   ├── dkms.conf           # DKMS configuration (auto-detects Clang/LLVM kernels)
 │   └── Makefile            # Kernel module build & install targets
-├── lib/                    # Userspace C runtime library (librpp.a / librpp.so)
-│   ├── rpp.h               # Public API: device, power/freq, DMA, scheduler, TLV graph loader
+├── lib/                    # Userspace C runtime library (librpp.a / librpp.so / rpp.pc)
+│   ├── rpp.h               # Public API: device, power/freq, DMA, scheduler, rpp_ring, TLV graph, arena
 │   ├── librpp.c            # Implementation wrapping /dev/rppN + BAR2 scheduler ABI
-│   └── Makefile            # Static & shared library build
+│   ├── rpp.pc              # pkg-config descriptor (pkg-config --cflags --libs rpp)
+│   └── Makefile            # Static/shared library build & install
+├── python/                 # Zero-dependency Python ctypes binding over librpp.so
+│   └── rpp.py              # RppDevice, RppGraph, RppRing, RppArena, pack_tlv_section
 ├── tools/                  # Userspace bringup, scheduler, and testing utilities
+│   ├── rpp_cli.c           # Unified CLI: info, power, freq, memtest (8 GiB + MB/s), bench, run
 │   ├── rpp_test.c          # Hardware query, eDMA round-trip (4B/4K/1M), BAR0, power, ZC DMA
 │   ├── rpp_ioctl_test.c    # Edge-case & fault-recovery suite (154 cases in sim_test.sh)
 │   ├── rpp_queues.c        # Live BAR2 10-queue scheduler + SoC CORE_BUSY/CDMA_IDLE inspector
-│   ├── rpp_exec.c          # Queue 1 master sche_desc & Q1->Q2 sub-queue hardware runner
+│   ├── rpp_exec.c          # Queue 1 master sche_desc, Q1->Q2, --tlv-test, --graph runner
 │   ├── test_blob.c         # Standalone userspace validator for rpp_blob.c against blobs
 │   └── Makefile            # Tools build definition
 ├── udev/                   # udev rules for non-root /dev/rpp* access
@@ -162,10 +166,11 @@ sudo LLVM=1 ./vm/test.sh --card
 ```
 `vm/test.sh` binds `0000:04:00.0` to `vfio-pci`, fsyncs serial output line-by-line to `vm/logs/`, and verifies DMA, MPU power/DVFS, Queue 1 → Queue 2 hardware dispatch, and clean unload/reload.
 
-### Option C: Building `librpp` & Userspace Tools
+### Option C: Building `librpp`, Python Binding & Userspace Tools
 ```bash
-make -C lib      # produces lib/librpp.a and lib/librpp.so
-make -C tools    # produces rpp_test, rpp_ioctl_test, rpp_queues, rpp_exec, test_blob
+make -C lib      # produces lib/librpp.a and lib/librpp.so (sudo make -C lib install)
+make -C tools    # produces rpp_cli, rpp_queues, rpp_exec, rpp_test, rpp_ioctl_test, test_blob
+python3 python/rpp.py
 ./tools/rpp_exec --dry-run
 ```
 
