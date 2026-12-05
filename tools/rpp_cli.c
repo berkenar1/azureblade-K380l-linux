@@ -188,6 +188,65 @@ static int cmd_run(struct rpp_ctx *ctx, const char *path)
 	return rc == 0 ? 0 : 1;
 }
 
+static int cmd_bench(struct rpp_ctx *ctx, unsigned iters)
+{
+	const uint32_t ring_base = 0x00100000U;
+	const uint32_t q2_ddr = 0x00110000U;
+	const uint32_t empty_ring = 0x00120000U;
+	struct rpp_ring ring;
+	uint32_t q2_desc[16];
+
+	if (iters == 0 || iters > 64)
+		iters = 16;
+
+	memset(q2_desc, 0, sizeof(q2_desc));
+	q2_desc[0] = (2U << 8) | 0x01U;
+	q2_desc[8] = (2U << 8) | 0x02U;
+	if (rpp_dma_write(ctx, q2_desc, sizeof(q2_desc), q2_ddr) < 0) {
+		perror("rpp_dma_write(Q2)");
+		return 1;
+	}
+	if (rpp_ring_init(ctx, &ring, ring_base, iters, empty_ring) < 0) {
+		perror("rpp_ring_init");
+		return 1;
+	}
+
+	struct rpp_subq_entry subq[4];
+	subq[0].queue = 2;
+	subq[0].head_addr = q2_ddr;
+	subq[0].tail_addr = q2_ddr + sizeof(q2_desc);
+	for (unsigned k = 1; k < 4; k++) {
+		unsigned q = k + 2;
+		uint32_t addr = empty_ring + q * 0x1000U;
+		subq[k].queue = (uint8_t)q;
+		subq[k].head_addr = addr;
+		subq[k].tail_addr = addr;
+	}
+
+	struct rpp_sche_desc desc;
+	rpp_sche_desc_build(&desc, 1, subq, true);
+
+	uint64_t total_us = 0, min_us = UINT64_MAX, max_us = 0;
+	for (unsigned i = 0; i < iters; i++) {
+		struct rpp_exec_result res;
+		rpp_sched_reset_event(ctx, 2);
+		if (rpp_ring_submit(ctx, &ring, &desc, 1000, &res) < 0) {
+			fprintf(stderr, "bench iter %u failed (cur=0x%08x)\n", i, res.cur_head_after);
+			return 1;
+		}
+		total_us += res.elapsed_us;
+		if (res.elapsed_us < min_us)
+			min_us = res.elapsed_us;
+		if (res.elapsed_us > max_us)
+			max_us = res.elapsed_us;
+	}
+	double avg_us = (double)total_us / (double)iters;
+	double ops_s = avg_us > 0.0 ? 1000000.0 / avg_us : 0.0;
+	printf("Queue 1->2 Pipelined Bench (%u ops): avg %.1f us (min %" PRIu64 " us, max %" PRIu64 " us) -> %.0f ops/s [OK]\n",
+	       iters, avg_us, min_us, max_us, ops_s);
+	return 0;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -197,6 +256,7 @@ static void usage(const char *prog)
 		"  power <active|sleep> Set MPU power state\n"
 		"  freq <hex>           Set MPU frequency param (e.g. 0x1d)\n"
 		"  memtest              Probe LPDDR size (up to 8 GiB) and eDMA bandwidth\n"
+		"  bench [N]            Run N pipelined Q1->Q2 hardware dispatches (default 16)\n"
 		"  run <graph.bin>      Load and execute a compiled RPP TLV graph\n",
 		prog);
 }
@@ -244,6 +304,9 @@ int main(int argc, char **argv)
 		}
 	} else if (!strcmp(cmd, "memtest")) {
 		rc = cmd_memtest(ctx);
+	} else if (!strcmp(cmd, "bench")) {
+		unsigned n = (argi < argc) ? (unsigned)strtoul(argv[argi], NULL, 0) : 16U;
+		rc = cmd_bench(ctx, n);
 	} else if (!strcmp(cmd, "run") && argi < argc) {
 		rc = cmd_run(ctx, argv[argi]);
 	} else {

@@ -172,6 +172,20 @@ struct rpp_graph {
 	unsigned num_outputs;
 };
 
+/* Pipelined Queue 1 ring (matches dNPULibrary.dll graphExecWithHead/Tail) */
+struct rpp_ring {
+	uint32_t base_ddr;	/* DDR start of 0xC0-byte sche_desc slots */
+	uint32_t capacity;	/* number of 0xC0 slots */
+	uint32_t next_tid;	/* next slot index */
+	bool armed;
+};
+
+int rpp_ring_init(struct rpp_ctx *ctx, struct rpp_ring *ring,
+		  uint32_t base_ddr, uint32_t capacity, uint32_t empty_ring_base);
+int rpp_ring_submit(struct rpp_ctx *ctx, struct rpp_ring *ring,
+		    const struct rpp_sche_desc *desc, int timeout_ms,
+		    struct rpp_exec_result *res);
+
 /* Simple aligned device LPDDR arena allocator */
 struct rpp_arena {
 	uint64_t base;

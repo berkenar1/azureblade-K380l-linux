@@ -208,7 +208,7 @@ int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out)
 	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0) {
 		out->ready_flags = (uint32_t)p.data.caps.ready_flags;
 		out->wr_chans = (uint8_t)(p.data.caps.dma_info & 0xffU);
-		out->rd_chans = (uint8_t)((p.data.caps.dma_info >> 8) & 0xffU);
+		out->rd_chans = (uint8_t)((p.data.caps.dma_info >> 16) & 0xffU);
 	}
 
 	memset(&p, 0, sizeof(p));
@@ -699,4 +699,119 @@ void rpp_arena_reset(struct rpp_arena *a)
 {
 	if (a)
 		a->cursor = 0;
+}
+
+int rpp_ring_init(struct rpp_ctx *ctx, struct rpp_ring *ring,
+		  uint32_t base_ddr, uint32_t capacity, uint32_t empty_ring_base)
+{
+	if (!ctx || !ring || capacity == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (rpp_sched_init(ctx, empty_ring_base) < 0)
+		return -1;
+	ring->base_ddr = base_ddr;
+	ring->capacity = capacity;
+	ring->next_tid = 0;
+	ring->armed = false;
+	return 0;
+}
+
+int rpp_ring_submit(struct rpp_ctx *ctx, struct rpp_ring *ring,
+		    const struct rpp_sche_desc *desc, int timeout_ms,
+		    struct rpp_exec_result *res)
+{
+	uint32_t tid, desc_start, desc_end, expect_comp_off;
+	uint16_t end_id;
+	bool want_irq;
+
+	if (!ctx || !ring || !desc) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (ring->next_tid >= ring->capacity) {
+		ring->next_tid = 0;
+		ring->armed = false;
+	}
+	tid = ring->next_tid;
+	desc_start = ring->base_ddr + tid * RPP_SCHE_DESC_SIZE;
+	desc_end = desc_start + RPP_SCHE_DESC_SIZE;
+	expect_comp_off = desc_start + 0xA0U;
+	end_id = (uint16_t)((desc->end_word >> 8) & 0xfffU);
+	want_irq = (desc->end_word & 0x20U) != 0;
+
+	if (rpp_dma_write(ctx, desc, sizeof(*desc), desc_start) < 0)
+		return -1;
+	if (rd32(ctx->sched, SCHED_IDLE_MASK) == 0xffffffffU) {
+		errno = ENODEV;
+		return -1;
+	}
+
+	rpp_sched_reset_event(ctx, end_id);
+
+	uint64_t t0 = now_us();
+	if (!ring->armed) {
+		wr32(ctx->sched, Q_HEAD_BASE(1), desc_start);
+		wr32(ctx->sched, Q_TAIL(1), desc_start);
+		wr32(ctx->sched, Q_START(1), 1);
+		ring->armed = true;
+	}
+
+	uint32_t cur_before = rd32(ctx->sched, Q_CUR_HEAD(1));
+	wr32(ctx->sched, Q_TAIL(1), desc_end);
+	wr32(ctx->sched, Q_UPDATE(1), 1);
+
+	uint64_t deadline = t0 + (uint64_t)(timeout_ms > 0 ? timeout_ms : 2000) * 1000ULL;
+	bool cur_done = false, comp_latched = false;
+
+	/* Tight spin first (sub-100us hardware completion), then sleep */
+	for (unsigned spin = 0; spin < 2000; spin++) {
+		uint32_t cur = rd32(ctx->sched, Q_CUR_HEAD(1));
+		uint32_t idle = rd32(ctx->sched, SCHED_IDLE_MASK);
+		uint32_t comp_st = rd32(ctx->sched, COMP_STATUS);
+		uint32_t comp_off = rd32(ctx->sched, COMP_PAYLOAD_OFF);
+
+		if (cur == desc_end && ((idle >> 1) & 1U))
+			cur_done = true;
+		if (comp_st != 0 && comp_off == expect_comp_off)
+			comp_latched = true;
+		if (cur_done && (!want_irq || comp_latched))
+			break;
+	}
+	while (!(cur_done && (!want_irq || comp_latched)) && now_us() < deadline) {
+		uint32_t cur = rd32(ctx->sched, Q_CUR_HEAD(1));
+		uint32_t idle = rd32(ctx->sched, SCHED_IDLE_MASK);
+		uint32_t comp_st = rd32(ctx->sched, COMP_STATUS);
+		uint32_t comp_off = rd32(ctx->sched, COMP_PAYLOAD_OFF);
+
+		if (cur == desc_end && ((idle >> 1) & 1U))
+			cur_done = true;
+		if (comp_st != 0 && comp_off == expect_comp_off)
+			comp_latched = true;
+		if (cur_done && (!want_irq || comp_latched))
+			break;
+		usleep(20);
+	}
+
+	uint64_t dt_us = now_us() - t0;
+	uint32_t cur_after = rd32(ctx->sched, Q_CUR_HEAD(1));
+	uint32_t idle_after = rd32(ctx->sched, SCHED_IDLE_MASK);
+	uint32_t comp_st_after = rd32(ctx->sched, COMP_STATUS);
+	uint32_t comp_off_after = rd32(ctx->sched, COMP_PAYLOAD_OFF);
+
+	if (comp_latched)
+		wr32(ctx->sched, COMP_ACK, 1);
+
+	ring->next_tid++;
+	if (res) {
+		res->elapsed_us = dt_us;
+		res->cur_head_before = cur_before;
+		res->cur_head_after = cur_after;
+		res->idle_mask = idle_after & 0x3ffU;
+		res->comp_status = comp_st_after;
+		res->comp_payload_off = comp_off_after;
+		res->got_irq = false;
+		res->completed = cur_done;
+	}
+	return cur_done ? 0 : -1;
 }
