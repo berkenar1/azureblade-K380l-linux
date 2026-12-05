@@ -204,7 +204,7 @@ int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out)
 	}
 
 	memset(&p, 0, sizeof(p));
-	p.subcmd = 5;
+	p.subcmd = 8;
 	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0) {
 		out->ready_flags = (uint32_t)p.data.caps.ready_flags;
 		out->wr_chans = (uint8_t)(p.data.caps.dma_info & 0xffU);
