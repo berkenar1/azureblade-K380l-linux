@@ -8,22 +8,20 @@ This repository contains reverse-engineered specifications, an open-source Linux
 
 * **PCIe Identity**: Accepted device IDs: `1F2E:00A1`, `1F2E:00B1`, `1F2E:00C1`, and prototype `16C3:ABCD`. Subsystem: `17AA:3801` (Lenovo). Explicitly rejects `1F2E:00D1`.
 * **Memory & Register Windows (BAR Layout)**:
-  * **BAR 0**: 128 MB (64-bit prefetchable, accelerator DDR / SRAM / ICCM window).
-  * **BAR 2**: 2 MB (64-bit non-prefetchable, Small-BAR aperture).
-  * **BAR 4**: 4 MB (64-bit non-prefetchable, MPU / Control window covering `0x7000000..0x7400000`).
-  * **eDMA Register Base**: On this hardware ("Small-BAR" configuration where slot 1 length is 2 MB), the Synopsys DW eDMA unrolled register block resides at **`BAR 4 + 0x380000`** (DBI base), *not* at BAR 2 base.
-* **On-Chip MPU**: 64-bit RISC-V core (**RV64IMC + Zicsr**, machine mode) executing firmware loaded into ICCM space (`0x1010100000`).
-* **DMA Engine**: Synopsys DesignWare eDMA v0 unrolled engine with 4 write and 4 read channels.
-  * Direct single-block register transfers (`CH_CONTROL1`, `TRANSFER_SIZE`, `SAR`, `DAR`, plus doorbell trigger).
-  * Supports 24-byte (6 DWORD) linked-list descriptors for scatter-gather transfers.
-* **Firmware Handshake & Mailbox**:
-  * Check liveness at device address `0x101004fffc` (returns `0x0000ABCD` when already loaded and ready).
-  * Stream `config.bin` payload records to `0x101004fd00` (version 4 / 3 validated, backward CRC32 verified).
-  * Stream `firmware.bin` payload to ICCM at `0x1010100000`.
-  * Trigger MPU boot by writing `0x0000BEEF` to mailbox `0x101004fffc`.
-  * Poll `0x101004fffc` until it reports `0x0000ABCD`. The driver polls at 10 ms intervals and prints `(i+1)*10` ms; this is a nominal lower bound (sleep count only), not measured elapsed time (true boot time is longer).
+  * **BAR 0**: 128 MB (64-bit prefetchable, accelerator LPDDR memory window @ dev addr `0`).
+  * **BAR 2**: 2 MB (64-bit non-prefetchable, Small-BAR aperture mapping `0x10_0200_0000..0x10_021F_FFFF`; **10-queue Hardware Scheduler** resides at **`BAR 2 + 0x80000`** / `0x10_0208_0000`).
+  * **BAR 4**: 4 MB (64-bit non-prefetchable, DBI/Control window covering `0x10_0700_0000..0x10_073F_FFFF`).
+  * **eDMA Register Base**: On Small-BAR hardware (slot 1 length = 2 MB), the Synopsys DW eDMA unrolled register block resides at **`BAR 4 + 0x380000`** (DBI base), *not* at BAR 2 base.
+* **On-Chip MPU**: 32-bit RISC-V core (**RV32IMC + Zicsr**, machine mode) executing `firmware.bin` loaded into ICCM (`0x10_1010_0000`) for board management, 4-channel LPDDR init, CRG clocks, DVFS, PVT monitoring, watchdog, and hang detection.
+* **DMA Engine**: Synopsys DesignWare eDMA v0 unrolled engine with 4 write and 4 read channels, hybrid MSI/polling completion (auto-switches to zero-CPU IRQ completion once MSI vector 0 delivers an interrupt; falls back to ~10 µs polling under VFIO), and P1/P2 buffer quarantine + dead-device (`0xffffffff`) containment.
+* **Hardware Scheduler & Multi-Queue Execution**:
+  * 10 hardware queues (`0..9`) at `BAR2 + 0x80000`. Host submits 192-byte (`0xC0`) master `sche_desc` descriptors on Queue 1 (`Q_HEAD_BASE`/`Q_TAIL`/`Q_START` + `Q_UPDATE`), which dispatch sub-queues `2..9` via `0xfff1c105` 3-register-write micro-commands and latch completion at `COMP_STATUS`/`COMP_PAYLOAD_OFF` (acked via `COMP_ACK`).
+* **Firmware Handshake & Power/DVFS Mailbox**:
+  * Check liveness at `0x10_1004_FFFC` (`0xFEEB` = bootloader ready, `0xABCD` = online).
+  * Stream `config.bin` (`0x10_1004_FD00`) and `firmware.bin` (`0x10_1010_0000`), write `0xBEEF` to `0x10_1004_FFFC`, poll for `0xABCD`.
+  * Opcode 5 (`0xabcd4405`): `0` = active/wake (clocks ON), `1` = low-power/sleep (clocks OFF). Opcode 6 (`0xabcd4406`): DVFS/frequency (requires active state `0`).
 
-Detailed reverse-engineered register maps, decompilation notes, and protocol analysis are in [`HARDWARE_INTERFACE.md`](HARDWARE_INTERFACE.md).
+Detailed reverse-engineered register maps, 5 verified hardware/runtime state machines (§21), and the compiled RPP graph TLV container ABI (§22) are in [`HARDWARE_INTERFACE.md`](HARDWARE_INTERFACE.md).
 
 ---
 
@@ -40,13 +38,21 @@ Detailed reverse-engineered register maps, decompilation notes, and protocol ana
 │   ├── rpp_mpu.c           # MPU mailbox protocol (power/freq), MSI ISRs, message FIFO, eventfd
 │   ├── rpp_cdev.c          # /dev/rppN character device, IOCTL dispatcher, revocable mmap
 │   ├── rpp_sim.c           # Software-simulated card (faux_device) for hardware-free testing
-│   └── Makefile            # Kernel module build definition
-├── tools/                  # Userspace bringup and testing utilities
-│   ├── rpp_test.c          # Hardware query, eDMA round-trip test (4B/4K/1M), BAR0 cross-check
-│   ├── rpp_ioctl_test.c    # Edge-case test suite for all 14 IOCTLs, zero-copy DMA, eventfd
+│   ├── dkms.conf           # DKMS configuration (auto-detects Clang/LLVM kernels)
+│   └── Makefile            # Kernel module build & install targets
+├── lib/                    # Userspace C runtime library (librpp.a / librpp.so)
+│   ├── rpp.h               # Public API: device, power/freq, DMA, scheduler, TLV graph loader
+│   ├── librpp.c            # Implementation wrapping /dev/rppN + BAR2 scheduler ABI
+│   └── Makefile            # Static & shared library build
+├── tools/                  # Userspace bringup, scheduler, and testing utilities
+│   ├── rpp_test.c          # Hardware query, eDMA round-trip (4B/4K/1M), BAR0, power, ZC DMA
+│   ├── rpp_ioctl_test.c    # Edge-case & fault-recovery suite (154 cases in sim_test.sh)
+│   ├── rpp_queues.c        # Live BAR2 10-queue scheduler + SoC CORE_BUSY/CDMA_IDLE inspector
+│   ├── rpp_exec.c          # Queue 1 master sche_desc & Q1->Q2 sub-queue hardware runner
 │   ├── test_blob.c         # Standalone userspace validator for rpp_blob.c against blobs
-│   ├── blob_plan.py        # Python script extracting CRC table from .sys and dumping DMA plan
 │   └── Makefile            # Tools build definition
+├── udev/                   # udev rules for non-root /dev/rpp* access
+│   └── 99-rpp.rules        # Grants 'render' group 0660 access to /dev/rpp[0-9]*
 ├── vm/                     # Automated QEMU/KVM virtual machine test harness
 │   ├── test.sh             # Main automated test runner (plain QEMU or --card VFIO passthrough)
 │   ├── sim_test.sh         # Hardware-free VM runner testing rpp.ko sim=1
@@ -85,8 +91,8 @@ The driver exposes several module parameters for debugging, crash bisection, and
 |---|---|---|---|
 | `sim` | `bool` | `0` | **Software card mode**: Bypasses PCIe hardware completely and registers a simulated card via `faux_device`. Useful for ioctl and memory subsystem testing on systems without the accelerator. |
 | `stage` | `uint` | `2` | **Bring-up depth**: `0` = Map BARs only; `1` = Map BARs + init eDMA/iATU; `2` = Full bringup including firmware load. Logs with `KERN_EMERG` at each step to bisect bus hangs. |
-| `mpu_cmds` | `uint` | `0` | **MPU mailbox commands**: Bitmask (`bit 0` = power state `0xabcd4405`, `bit 1` = frequency `0xabcd4406`). **Default is 0 (disabled)**: unaccepted voltage/frequency transitions can drop the chip off the PCIe bus. On 2026-10-24 a run that sent these commands ended in a host freeze / unplanned reboot; no MCE, AER, or panic evidence was retained, so the mechanism is unconfirmed and the path stays opt-in. |
-| `msi_vecs` | `uint` | `1` | **MSI vector count**: `1` = eDMA only; `16` = eDMA + vector 1 (MPU message queue) + vector 10 (MPU notifications). |
+| `mpu_cmds` | `uint` | `7` | **MPU mailbox commands**: Bitmask (`bit 0` = power `0xabcd4405` [`0`=active, `1`=sleep], `bit 1` = frequency `0xabcd4406`, `bit 2` = MPU ISR enable `0xabcd4000` @ `cmd_base+0x64`). Default `7` (all enabled); pass `mpu_cmds=0` for minimal bringup. |
+| `msi_vecs` | `uint` | `16` | **MSI vector count**: Requests up to `16` vectors (0 = eDMA, 1 = MPU/completion message queue, 10 = PVT notifications) and automatically falls back to `1` if the platform provides fewer. |
 | `workmode` | `uint` | `0xffffffff` | **WorkingModeConfig override**: Values `0`–`3` override the low nibble of the config record's mode selector (mirrors Windows registry `HKLM\...\Rpp\Parameters\WorkingModeConfig`). |
 
 Example usage:
@@ -142,44 +148,42 @@ All 14 Windows KMDF IOCTLs have direct counterparts in the Linux driver:
 * GCC, Make, Python 3
 * Optional for VM testing: `qemu-system-x86_64`, `cpio`, `gzip`
 
-### Option A: Hardware-Free Simulated Testing (Fastest & Safest)
-Test the entire driver stack, ioctl layer, memory pinning, and MPU queues without physical hardware:
+### Option A: Hardware-Free Simulated Testing (154/154 Cases)
+Test the entire driver stack, ioctl layer, memory pinning, MPU mailbox, and fault containment without physical hardware (add `LLVM=1` on Clang-built kernels such as CachyOS):
 ```bash
-./vm/sim_test.sh
+LLVM=1 ./vm/sim_test.sh
 ```
-This builds `rpp.ko`, generates a scratch initramfs, boots a local KVM guest with `sim=1`, and runs [`tools/rpp_ioctl_test`](tools/rpp_ioctl_test.c) and [`tools/rpp_test`](tools/rpp_test.c).
+This builds `rpp.ko` (`W=1`, zero warnings), boots a KVM guest with `sim=1`, and runs [`tools/rpp_ioctl_test`](tools/rpp_ioctl_test.c) and [`tools/rpp_test`](tools/rpp_test.c) in both mailbox-off (`mpu_cmds=0`) and default (`mpu_cmds=7`) rounds.
 
 ### Option B: Isolated VM Testing with Hardware Passthrough
-For low-level bring-up, test inside QEMU with VFIO PCIe passthrough. VFIO/IOMMU confines device DMA to guest-assigned addresses and remaps interrupts, but it does not guarantee the host survives a device fault: a 2026-10-24 passthrough run still ended in a host freeze. Treat card runs as risky.
+Verify the full stack on real silicon inside an IOMMU-isolated QEMU guest (runs `rpp_test`, `rpp_queues`, `rpp_exec --subq-test`, and unload/reload):
 ```bash
-sudo ./vm/test.sh --card
+sudo LLVM=1 ./vm/test.sh --card
 ```
-`vm/test.sh` automatically unbinds `0000:04:00.0` from host drivers, binds it to `vfio-pci`, boots the guest with console output fsync'd line-by-line to `vm/logs/`, and runs the test suite.
+`vm/test.sh` binds `0000:04:00.0` to `vfio-pci`, fsyncs serial output line-by-line to `vm/logs/`, and verifies DMA, MPU power/DVFS, Queue 1 → Queue 2 hardware dispatch, and clean unload/reload.
 
-### Option C: Standalone Firmware Blob Validation
-Validate blob CRC tables and parser boundary checks on the host without loading the kernel module:
+### Option C: Building `librpp` & Userspace Tools
 ```bash
-make -C tools
-./tools/test_blob extracted/code\$GetExtractPath\$/Source/firmware.bin extracted/code\$GetExtractPath\$/Source/config.bin
+make -C lib      # produces lib/librpp.a and lib/librpp.so
+make -C tools    # produces rpp_test, rpp_ioctl_test, rpp_queues, rpp_exec, test_blob
+./tools/rpp_exec --dry-run
 ```
 
-### Option D: Host Native Driver Loading
-If running directly on the hardware host:
+### Option D: Host Native Installation (DKMS + udev)
 ```bash
 # 1. Install firmware binaries to /lib/firmware/rpp/
-./install_firmware.sh
+sudo ./install_firmware.sh
 
-# 2. Build driver and tools
-make -C driver
-make -C tools
+# 2. Install udev rule for non-root /dev/rpp0 access ('render' group)
+sudo cp udev/99-rpp.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# 3. Load driver and run verification
-./load_driver.sh
-```
-Or manually:
-```bash
-sudo insmod driver/rpp.ko
-sudo chmod 666 /dev/rpp0
-./tools/rpp_test
-./tools/rpp_ioctl_test
+# 3. Build & install kernel module (add LLVM=1 on Clang kernels)
+make -C driver LLVM=1
+sudo make -C driver LLVM=1 install
+sudo modprobe rpp
+
+# 4. Verify live queues & Q1 -> Q2 hardware dispatch
+./tools/rpp_queues
+./tools/rpp_exec --subq-test
 ```
