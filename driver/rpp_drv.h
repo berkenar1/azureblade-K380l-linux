@@ -23,6 +23,7 @@
 #include <linux/list.h>
 #include <linux/scatterlist.h>
 #include <linux/dma-direction.h>
+#include <linux/completion.h>
 #include "rpp_uapi.h"
 
 #define RPP_DRV_NAME		"rpp"
@@ -99,8 +100,10 @@
 #define DW_EDMA_WRITE_ABORT_IMWR_LO	0x068
 #define DW_EDMA_WRITE_ABORT_IMWR_HI	0x06C
 #define DW_EDMA_WRITE_CH_IMWR_DATA	0x070	/* u16 per channel (FUN_140006088) */
+#define DW_EDMA_WRITE_LL_ERR_EN		0x090	/* FUN_140005f80: [7:0] LLEIE, [23:16] RLEIE */
 #define DW_EDMA_READ_INT_STATUS		0x0A0
 #define DW_EDMA_READ_INT_CLEAR		0x0AC
+#define DW_EDMA_READ_LL_ERR_EN		0x0C4	/* FUN_140005f80 */
 #define DW_EDMA_READ_DONE_IMWR_LO	0x0CC
 #define DW_EDMA_READ_DONE_IMWR_HI	0x0D0
 #define DW_EDMA_READ_ABORT_IMWR_LO	0x0D4
@@ -127,6 +130,27 @@
 #define DW_EDMA_CS_HALTED		2
 #define DW_EDMA_MAX_XFER		SZ_64M	/* 0x04000000 B = 64 MiB; FUN_140008200: size-1 <= 0x3FFFFFF */
 #define DW_EDMA_MAX_CH			8
+
+/*
+ * 24-byte DW eDMA Linked-List descriptor (FUN_140005e4c / FUN_140005ff4).
+ *   Data element:  ctrl = CB(bit0) | (last ? LIE(bit3)|RIE(bit4) : 0)
+ *   Link element:  ctrl = LLP(bit2) | CB(0 to terminate when CCS=1)
+ */
+struct rpp_edma_ll_desc {
+	__le32 ctrl;
+	__le32 size;
+	__le32 sar_lo;
+	__le32 sar_hi;
+	__le32 dar_lo;
+	__le32 dar_hi;
+} __packed;
+#define DW_EDMA_LL_CB			BIT(0)
+#define DW_EDMA_LL_TCB			BIT(1)
+#define DW_EDMA_LL_LLP			BIT(2)
+#define DW_EDMA_LL_LIE			BIT(3)
+#define DW_EDMA_LL_RIE			BIT(4)
+#define RPP_EDMA_LL_BYTES		SZ_64K
+#define RPP_EDMA_LL_MAX_DATA		((RPP_EDMA_LL_BYTES / sizeof(struct rpp_edma_ll_desc)) - 1)
 
 /* engine selector (Windows "dirc"): engines are named from the device side */
 #define RPP_ENGINE_WRITE	0	/* device -> host */
@@ -192,6 +216,11 @@ struct rpp_dev {
 	/* eDMA */
 	u8 num_wr_chans, num_rd_chans;
 	struct mutex xfer_lock[2];	/* per direction, devext+0xe50 (rd) / +0xe20 (wr) */
+	struct completion xfer_done[2][DW_EDMA_MAX_CH];
+	atomic_t edma_int_seen[2];	/* INT_STATUS bits latched by rpp_edma_irq */
+	bool edma_irq_works;		/* set once MSI vector 0 delivers an eDMA IRQ */
+	struct rpp_edma_ll_desc *ll_cpu[2];	/* pre-allocated coherent LL ring per engine */
+	dma_addr_t ll_bus[2];
 	u64 imwr_addr;			/* devext+0x8b0 */
 	u16 imwr_data;			/* devext+0x8b8 */
 	int irq;
@@ -264,6 +293,7 @@ struct rpp_file {
 
 /* rpp_edma.c */
 int rpp_edma_init(struct rpp_dev *rdev);
+void rpp_edma_free_ll(struct rpp_dev *rdev);
 void rpp_edma_quiesce(struct rpp_dev *rdev);
 irqreturn_t rpp_edma_irq(int irq, void *data);
 /*
@@ -277,6 +307,9 @@ irqreturn_t rpp_edma_irq(int irq, void *data);
 enum rpp_stop { RPP_STOP_PROVEN, RPP_STOP_ENGINE, RPP_STOP_BOTH };
 int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		  u32 len, u32 timeout, bool *safe);
+int rpp_edma_xfer_sg(struct rpp_dev *rdev, int engine, int ch,
+		     struct sg_table *sgt, u64 dev_addr, int dir,
+		     u32 timeout, bool *safe);
 /* P1 quarantine: take ownership of resources whose DMA cannot be proven idle */
 void rpp_quarantine_coherent(struct rpp_dev *rdev, void *cpu, dma_addr_t bus, size_t len);
 void rpp_quarantine_pages(struct rpp_dev *rdev, struct page **pages, unsigned int npages,

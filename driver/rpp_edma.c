@@ -23,6 +23,8 @@
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
+#include <linux/kthread.h>
+#include <linux/completion.h>
 
 /*
  * Test-only fault injection (sim builds). Arm via
@@ -55,6 +57,35 @@ module_param(dead_events, uint, 0444);
 MODULE_PARM_DESC(dead_events, "read-only: device-dead latches observed");
 
 /*
+ * ---- Test-only MMIO interleaving hook (isolated from production) ----
+ *
+ * The device-loss contract is: ew()/er() check rpp_dev_is_dead() ONCE and, if
+ * the device was live at that check, proceed to the MMIO. There is no barrier
+ * pairing the check with the store, so an access already admitted past the
+ * check completes even if another CPU latches device-dead in between. This
+ * block lets a self-test observe that decision through the real ew() without
+ * touching hardware:
+ *
+ *   - ew_mock_sink, when non-NULL, replaces the iowrite32() in ew() with a
+ *     store into test RAM. It is NULL in every normal path (production and
+ *     ordinary sim), so this adds no behaviour unless the self-test arms it.
+ *   - ew_gate_armed, when true, makes ew() wait on ew_reached/ew_release
+ *     EXACTLY ONCE, after the liveness check and before the (mocked) store,
+ *     so the test can inject a concurrent rpp_mark_dead() into that window
+ *     using explicit completions, not sleeps.
+ *
+ * Everything here is driven only by rpp_edma_selftest_lossrace(), which runs
+ * only under sim=1 when explicitly invoked. None of it is reachable on real
+ * hardware paths.
+ */
+static u32 *ew_mock_sink;		/* test RAM backing the mocked register */
+static u32 ew_mock_last_reg;		/* reg offset of the last mocked write */
+static bool ew_gate_armed;		/* gate the next ew() exactly once */
+static bool ew_gate_used;		/* one-shot guard */
+static DECLARE_COMPLETION(ew_reached);	/* ew() has passed the live check */
+static DECLARE_COMPLETION(ew_release);	/* test says: now do the store */
+
+/*
  * P2 device-dead latch. Set when a register reads all-ones: the endpoint has
  * dropped off the bus. Idempotent and one-way (no in-tree clear). It does NOT
  * touch engine_poisoned[] or the quarantine list; those persist independently.
@@ -67,6 +98,118 @@ void rpp_mark_dead(struct rpp_dev *rdev, const char *who)
 	dead_events++;
 	dev_err(rdev->dev, "device dead (all-ones via %s); suppressing all MMIO\n", who);
 }
+
+/*
+ * ---- Loss-race self-test (sim only; off by default) ----
+ *
+ * Observes the real ew() decision when device-dead is latched *after* ew()'s
+ * liveness check but *before* its store. Result is published read-only:
+ *   selftest_lossrace_result:
+ *     0 = not run
+ *     1 = the admitted write reached the mock backend AFTER loss was latched
+ *         (contract: already-admitted access completes)
+ *     2 = the admitted write was suppressed (would mean a barrier/recheck)
+ *     3 = harness error (kthread or ordering failure)
+ *
+ * This runs only via `sim=1` + writing 1 to selftest_lossrace, and uses the
+ * gate/mock hook above. It never maps real MMIO and is never invoked on a
+ * hardware path.
+ */
+static unsigned int selftest_lossrace_result;
+module_param(selftest_lossrace_result, uint, 0444);
+MODULE_PARM_DESC(selftest_lossrace_result,
+		 "read-only: 0=not run 1=write-after-loss 2=suppressed 3=harness-error");
+
+struct ew_race_ctx {
+	struct rpp_dev *rdev;
+	u32 sink;
+};
+
+static inline void ew(struct rpp_dev *rdev, u32 reg, u32 v);	/* defined below */
+
+static int ew_race_writer(void *data)
+{
+	struct ew_race_ctx *ctx = data;
+
+	/* Drive one real ew(); it will block in the armed gate after the check. */
+	ew(ctx->rdev, 0x1234, 0xa5a5a5a5);
+	return 0;
+}
+
+extern bool rpp_selftest_enabled(void);	/* defined in rpp_main.c, sim gate */
+
+static int selftest_lossrace_set(const char *val, const struct kernel_param *kp)
+{
+	struct ew_race_ctx ctx;
+	struct task_struct *t;
+	unsigned int trigger;
+	int ret;
+
+	ret = kstrtouint(val, 0, &trigger);
+	if (ret)
+		return ret;
+	if (trigger != 1)
+		return -EINVAL;
+	if (!rpp_selftest_enabled()) {
+		/* not sim: refuse, never touch the hook on a hardware build */
+		return -EPERM;
+	}
+
+	/* Fresh state for a single, one-shot run. */
+	reinit_completion(&ew_reached);
+	reinit_completion(&ew_release);
+	ew_gate_used = false;
+	ctx.rdev = kzalloc(sizeof(*ctx.rdev), GFP_KERNEL);
+	if (!ctx.rdev)
+		return -ENOMEM;
+	ctx.rdev->dev = NULL;		/* dev_err(NULL, ...) is safe */
+	ctx.rdev->sim = true;
+	ctx.rdev->device_dead = false;	/* start live */
+	ctx.sink = 0;
+
+	ew_mock_sink = &ctx.sink;	/* route this ew() to test RAM */
+	WRITE_ONCE(ew_gate_armed, true);
+
+	t = kthread_run(ew_race_writer, &ctx, "rpp-ewrace");
+	if (IS_ERR(t)) {
+		selftest_lossrace_result = 3;
+		goto out;
+	}
+
+	/* Wait until ew() is past the liveness check, inside the gate. */
+	if (!wait_for_completion_timeout(&ew_reached, msecs_to_jiffies(2000))) {
+		selftest_lossrace_result = 3;
+		WRITE_ONCE(ew_gate_armed, false);
+		complete(&ew_release);
+		kthread_stop(t);
+		goto out;
+	}
+
+	/* Thread B: latch device loss while A is parked after its check. */
+	rpp_mark_dead(ctx.rdev, "selftest-lossrace");
+
+	/* Release A and let it finish its (mocked) store. */
+	complete(&ew_release);
+	kthread_stop(t);		/* writer has returned; this just reaps */
+
+	/*
+	 * ctx.sink != 0 means the admitted write landed AFTER loss was latched.
+	 * That is the real, current contract: ew() checks liveness once and
+	 * has no barrier re-checking it before the store.
+	 */
+	selftest_lossrace_result = (ctx.sink == 0xa5a5a5a5) ? 1 : 2;
+out:
+	WRITE_ONCE(ew_gate_armed, false);
+	ew_mock_sink = NULL;
+	kfree(ctx.rdev);	/* sole owner; never registered anywhere */
+	return strlen(val);
+}
+
+static const struct kernel_param_ops selftest_lossrace_ops = {
+	.set = selftest_lossrace_set,
+};
+module_param_cb(selftest_lossrace, &selftest_lossrace_ops, NULL, 0200);
+MODULE_PARM_DESC(selftest_lossrace, "test only: write 1 (sim) to run the check->loss->write race");
 
 /*
  * P1 DMA recovery. When a transfer cannot be proven to have stopped, the
@@ -171,7 +314,24 @@ static inline void ew(struct rpp_dev *rdev, u32 reg, u32 v)
 {
 	if (rpp_dev_is_dead(rdev))
 		return;
+	/*
+	 * Test-only window between the liveness check and the store. Off by
+	 * default (ew_gate_armed == false), so production/sim behaviour is
+	 * unchanged. When armed, block exactly once so the self-test can latch
+	 * device-dead concurrently and observe whether this admitted access
+	 * still completes.
+	 */
+	if (unlikely(ew_gate_armed) && !ew_gate_used) {
+		ew_gate_used = true;
+		complete(&ew_reached);
+		wait_for_completion(&ew_release);
+	}
 	dev_writes++;
+	if (unlikely(ew_mock_sink)) {
+		ew_mock_last_reg = reg;
+		WRITE_ONCE(*ew_mock_sink, v);	/* mocked register, not real MMIO */
+		return;
+	}
 	iowrite32(v, rdev->edma + reg);
 }
 
@@ -268,12 +428,40 @@ int rpp_edma_init(struct rpp_dev *rdev)
 	ew(rdev, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
 	ew(rdev, DW_EDMA_READ_INT_CLEAR, DW_EDMA_INT_CLEAR_ALL);
 
+	/* Pre-allocate coherent Linked-List descriptor rings (idempotent across resume) */
+	for (i = 0; i < 2; i++) {
+		if (!rdev->ll_cpu[i]) {
+			rdev->ll_cpu[i] = dma_alloc_coherent(rdev->dev, RPP_EDMA_LL_BYTES,
+							     &rdev->ll_bus[i], GFP_KERNEL);
+			if (!rdev->ll_cpu[i]) {
+				dev_warn(rdev->dev,
+					 "eDMA LL ring alloc failed for engine %d (falling back to single-block)\n",
+					 i);
+			}
+		}
+	}
+
 	engine_enable(rdev, RPP_ENGINE_WRITE, true);
 	engine_enable(rdev, RPP_ENGINE_READ, true);
 
-	dev_info(rdev->dev, "eDMA: %u write / %u read channels\n",
-		 rdev->num_wr_chans, rdev->num_rd_chans);
+	dev_info(rdev->dev, "eDMA: %u write / %u read channels (LL ring %s)\n",
+		 rdev->num_wr_chans, rdev->num_rd_chans,
+		 (rdev->ll_cpu[0] && rdev->ll_cpu[1]) ? "ready" : "disabled");
 	return 0;
+}
+
+void rpp_edma_free_ll(struct rpp_dev *rdev)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (rdev->ll_cpu[i]) {
+			dma_free_coherent(rdev->dev, RPP_EDMA_LL_BYTES,
+					  rdev->ll_cpu[i], rdev->ll_bus[i]);
+			rdev->ll_cpu[i] = NULL;
+			rdev->ll_bus[i] = 0;
+		}
+	}
 }
 
 /* Stop both engines and drop pending interrupt status (suspend / remove). */
@@ -290,45 +478,169 @@ void rpp_edma_quiesce(struct rpp_dev *rdev)
 }
 
 /*
- * MSI handler. Transfers complete by polling INT_STATUS (see top comment), so
- * the ISR only accounts the interrupt; it must not clear INT_STATUS or the
- * poller would miss the completion. Returning IRQ_HANDLED for every MSI is
- * correct because MSI is never shared.
+ * MSI vector 0 handler. Reads and clears both eDMA INT_STATUS registers,
+ * latches the observed bits into edma_int_seen[], and wakes any channel
+ * sleeping in rpp_edma_wait().
  */
 irqreturn_t rpp_edma_irq(int irq, void *data)
 {
 	struct rpp_dev *rdev = data;
+	int eng, ch;
 
 	rdev->irq_count++;
+	if (rdev->sim || rpp_dev_is_dead(rdev) || !rdev->edma)
+		return IRQ_HANDLED;
+
+	for (eng = 0; eng < 2; eng++) {
+		u32 stat_reg = eng_reg(eng, DW_EDMA_WRITE_INT_STATUS, DW_EDMA_READ_INT_STATUS);
+		u32 clr_reg = eng_reg(eng, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_READ_INT_CLEAR);
+		u32 st = er(rdev, stat_reg);
+
+		if (!st || st == 0xffffffff)
+			continue;
+		ew(rdev, clr_reg, st);
+		atomic_or(st, &rdev->edma_int_seen[eng]);
+		WRITE_ONCE(rdev->edma_irq_works, true);
+		for (ch = 0; ch < DW_EDMA_MAX_CH; ch++)
+			if (st & (BIT(ch) | BIT(16 + ch)))
+				complete(&rdev->xfer_done[eng][ch]);
+	}
 	return IRQ_HANDLED;
+}
+
+/*
+ * Wait for a submitted eDMA transfer (single-block or Linked-List) on
+ * (engine, ch) to complete. Uses IRQ-driven completion once MSI vector 0 is
+ * proven to deliver eDMA interrupts (bare metal), and falls back to low-latency
+ * INT_STATUS polling when IRQ delivery is unavailable (e.g. under VFIO where
+ * guest PCI config MSI address differs from the host IOMMU IRTE address).
+ */
+static int rpp_edma_wait(struct rpp_dev *rdev, int engine, int ch,
+			 u32 timeout, bool *safe, const char *tag)
+{
+	u32 stat_reg = eng_reg(engine, DW_EDMA_WRITE_INT_STATUS, DW_EDMA_READ_INT_STATUS);
+	u32 clr_reg = eng_reg(engine, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_READ_INT_CLEAR);
+	u32 db_reg = eng_reg(engine, DW_EDMA_WRITE_DOORBELL, DW_EDMA_READ_DOORBELL);
+	u32 done = BIT(ch), abort = BIT(16 + ch), mask = done | abort;
+	u32 st, v = 0;
+	int ret = 0;
+
+	if (rdev->irq > 0 && READ_ONCE(rdev->edma_irq_works)) {
+		wait_for_completion_timeout(&rdev->xfer_done[engine][ch],
+					    msecs_to_jiffies(5000));
+		v = atomic_fetch_andnot(mask, &rdev->edma_int_seen[engine]) & mask;
+		if (!v && !rpp_dev_is_dead(rdev)) {
+			v = ioread32(rdev->edma + stat_reg);
+			if (v != 0xffffffff && (v & mask))
+				ew(rdev, clr_reg, v & mask);
+		}
+		if (v != 0xffffffff && !(v & mask))
+			ret = -ETIMEDOUT;
+	} else {
+		ret = readx_poll_timeout(ioread32, rdev->edma + stat_reg, v,
+					 (v & mask) || v == 0xffffffff ||
+					 (atomic_read(&rdev->edma_int_seen[engine]) & mask),
+					 10, 5000000);
+		if (!ret) {
+			u32 seen = atomic_fetch_andnot(mask, &rdev->edma_int_seen[engine]) & mask;
+
+			if (seen)
+				v = seen;
+			else if (v != 0xffffffff)
+				ew(rdev, clr_reg, v & mask);
+		}
+	}
+
+	if (ret || v == 0xffffffff || (v & abort)) {
+		bool gone = (v == 0xffffffff) || rpp_dev_is_dead(rdev);
+
+		dev_err(rdev->dev, "eDMA %s ch%d %s %s (INT_STATUS %#x, CONTROL1 %#x)\n",
+			engine ? "rd" : "wr", ch, tag,
+			ret ? "timeout" : gone ? "device gone" : "abort",
+			v, gone ? 0xffffffff : er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)));
+		if (!gone) {
+			/* FUN_140005ec0 with abort=1: request stop, then confirm */
+			ew(rdev, db_reg, BIT(31) | (ch & 7));
+			ew(rdev, clr_reg, mask);
+		}
+		rpp_edma_mark_unstopped(rdev, engine, gone ? RPP_STOP_BOTH : RPP_STOP_ENGINE,
+					safe, ch);
+		return ret ? -ETIMEDOUT : -EIO;
+	}
+
+	/* FUN_14000f3a0 tail: channel must report idle within timeout x 10 us */
+	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
+				 v, v == 0xffffffff || !ch_busy((v >> 5) & 3), 10,
+				 (u64)max(timeout, 1u) * 10);
+	if (v == 0xffffffff) {
+		dev_err(rdev->dev, "eDMA %s ch%d %s: device gone during tail poll\n",
+			engine ? "rd" : "wr", ch, tag);
+		rpp_edma_mark_unstopped(rdev, engine, RPP_STOP_BOTH, safe, ch);
+		return -EIO;
+	}
+	if (ret) {
+		st = (v >> 5) & 3;
+		dev_err(rdev->dev, "eDMA %s ch%d %s done but status %u\n",
+			engine ? "rd" : "wr", ch, tag, st);
+		/* done-but-busy: request abort, then poison without claiming stop */
+		ew(rdev, db_reg, BIT(31) | (ch & 7));
+		ew(rdev, clr_reg, mask);
+		rpp_edma_mark_unstopped(rdev, engine, RPP_STOP_ENGINE, safe, ch);
+		return -ETIMEDOUT;
+	}
+	/* valid, readable CONTROL1 observed not-busy: buffer release is safe */
+	return 0;
+}
+
+static int rpp_edma_prep_ch(struct rpp_dev *rdev, int engine, int ch)
+{
+	u32 clr_reg = eng_reg(engine, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_READ_INT_CLEAR);
+	u32 mask = BIT(ch) | BIT(16 + ch);
+	u32 v;
+	int ret;
+
+	/* FUN_14000f3a0: wait for the channel to leave running/halted (99999 x 10 us) */
+	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
+				 v, v == 0xffffffff || !ch_busy((v >> 5) & 3), 10, 1000000);
+	if (v == 0xffffffff) {
+		dev_err(rdev->dev, "eDMA %s ch%d: device gone before submit (CONTROL1 %#x)\n",
+			engine ? "rd" : "wr", ch, v);
+		rpp_mark_dead(rdev, "edma-pre");
+		return -ENODEV;	/* nothing submitted this call; buffer still safe */
+	}
+	if (ret) {
+		dev_err(rdev->dev, "eDMA %s ch%d stuck busy (CONTROL1 %#x)\n",
+			engine ? "rd" : "wr", ch, v);
+		return -EBUSY;	/* nothing submitted this call; buffer still safe */
+	}
+	atomic_andnot(mask, &rdev->edma_int_seen[engine]);
+	reinit_completion(&rdev->xfer_done[engine][ch]);
+	ew(rdev, clr_reg, mask);
+	engine_enable(rdev, engine, true);
+	return 0;
+}
+
+static void rpp_edma_set_arb_zero(struct rpp_dev *rdev, int engine, int ch)
+{
+	/* FUN_14000622c: arbitration weight for this channel = 0 */
+	u32 arb = eng_reg(engine, ch < 4 ? DW_EDMA_WRITE_ARB_LO : DW_EDMA_WRITE_ARB_HI,
+			  ch < 4 ? DW_EDMA_READ_ARB_LO : DW_EDMA_READ_ARB_HI);
+	u32 shift = (ch & 3) * 5;
+
+	ew(rdev, arb, er(rdev, arb) & ~(0x1fu << shift));
 }
 
 /*
  * One single-block transfer on (engine, ch). Mirrors FUN_140008200/80c0:
  * bounds checks, enable engine, CONTROL1 = 0x04000018, CONTROL1_HI = 0,
  * SIZE, SAR, DAR, weight 0, doorbell. Caller holds xfer_lock[engine].
- *
- * timeout: Windows poll-iteration count (10 us each), as passed to
- * rpp_mpu_xfer. The done-bit wait is additionally bounded by 5 s, the
- * Windows event wait.
  */
 int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		  u32 len, u32 timeout, bool *safe)
 {
-	u32 stat_reg = eng_reg(engine, DW_EDMA_WRITE_INT_STATUS, DW_EDMA_READ_INT_STATUS);
-	u32 clr_reg = eng_reg(engine, DW_EDMA_WRITE_INT_CLEAR, DW_EDMA_READ_INT_CLEAR);
 	u32 db_reg = eng_reg(engine, DW_EDMA_WRITE_DOORBELL, DW_EDMA_READ_DOORBELL);
-	u32 done = BIT(ch), abort = BIT(16 + ch), st, v;
 	int ret;
 
-	/*
-	 * *safe tells the caller whether its buffer/pages may be released. It
-	 * is true only after we observe a valid, readable CONTROL1 showing the
-	 * channel left running/halted, OR when nothing was ever submitted to the
-	 * hardware (sim, early argument errors, poisoned engine). It is false
-	 * whenever the device may still be touching the buffer; the caller then
-	 * quarantines instead of freeing. An all-ones read never sets it true.
-	 */
 	if (safe)
 		*safe = true;
 
@@ -336,15 +648,8 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		return -EINVAL;
 	if (len == 0 || len > DW_EDMA_MAX_XFER)
 		return -EINVAL;
-
-	/* Device gone: nothing was submitted, buffer stays safe to release. */
 	if (rpp_dev_is_dead(rdev))
 		return -ENODEV;
-
-	/*
-	 * A poisoned engine has an un-stopped transfer behind it; refuse new
-	 * work before touching any register (P1, no clear path exists).
-	 */
 	if (engine >= 0 && engine < 2 && rdev->engine_poisoned[engine]) {
 		dev_err(rdev->dev, "eDMA %s engine poisoned, refusing submit\n",
 			engine ? "rd" : "wr");
@@ -361,17 +666,10 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 		return rpp_sim_xfer(rdev, engine, sar, dar, len);
 	}
 
-	/* FUN_14000f3a0: wait for the channel to leave running/halted (99999 x 10 us) */
-	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
-				 v, !ch_busy((v >> 5) & 3), 10, 1000000);
-	if (ret) {
-		dev_err(rdev->dev, "eDMA %s ch%d stuck busy (CONTROL1 %#x)\n",
-			engine ? "rd" : "wr", ch, v);
-		return -EBUSY;	/* nothing submitted this call; buffer still safe */
-	}
+	ret = rpp_edma_prep_ch(rdev, engine, ch);
+	if (ret)
+		return ret;
 
-	ew(rdev, clr_reg, done | abort);
-	engine_enable(rdev, engine, true);
 	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1), DW_EDMA_CTRL1_SINGLE);
 	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1_HI), 0);
 	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_SIZE), len);
@@ -379,57 +677,108 @@ int rpp_edma_xfer(struct rpp_dev *rdev, int engine, int ch, u64 sar, u64 dar,
 	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_SAR_HI), upper_32_bits(sar));
 	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_DAR_LO), lower_32_bits(dar));
 	ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_DAR_HI), upper_32_bits(dar));
-	/* FUN_14000622c: arbitration weight for this channel = 0 */
-	{
-		u32 arb = eng_reg(engine, ch < 4 ? DW_EDMA_WRITE_ARB_LO : DW_EDMA_WRITE_ARB_HI,
-				  ch < 4 ? DW_EDMA_READ_ARB_LO : DW_EDMA_READ_ARB_HI);
-		u32 shift = (ch & 3) * 5;
-
-		ew(rdev, arb, er(rdev, arb) & ~(0x1fu << shift));
-	}
+	rpp_edma_set_arb_zero(rdev, engine, ch);
 	wmb();
 	ew(rdev, db_reg, ch & 7);	/* FUN_140005ec0, abort bit clear */
 
-	/* From here the engine owns the buffer until we prove otherwise. */
-	ret = readx_poll_timeout(ioread32, rdev->edma + stat_reg, v,
-				 (v & (done | abort)) || v == 0xffffffff, 10, 5000000);
-	if (ret || v == 0xffffffff || (v & abort)) {
-		bool gone = (v == 0xffffffff);
+	return rpp_edma_wait(rdev, engine, ch, timeout, safe, "single");
+}
 
-		dev_err(rdev->dev, "eDMA %s ch%d %s (INT_STATUS %#x, CONTROL1 %#x, %#x B %#llx->%#llx)\n",
-			engine ? "rd" : "wr", ch,
-			ret ? "timeout" : gone ? "device gone" : "abort",
-			v, gone ? 0xffffffff : er(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1)),
-			len, sar, dar);
-		if (!gone) {
-			/* FUN_140005ec0 with abort=1: request stop, then confirm */
-			ew(rdev, db_reg, BIT(31) | (ch & 7));
-			ew(rdev, clr_reg, done | abort);
-		}
-		rpp_edma_mark_unstopped(rdev, engine, gone ? RPP_STOP_BOTH : RPP_STOP_ENGINE,
-					safe, ch);
-		return ret ? -ETIMEDOUT : -EIO;
-	}
-	ew(rdev, clr_reg, done | abort);
+/*
+ * Scatter-gather Linked-List transfer on (engine, ch). Mirrors Windows
+ * FUN_140005f80 (LL_ERR_EN), FUN_140005dec(mode=1, 0x04000300),
+ * FUN_140005f34 (LLP), FUN_140005e4c (data elements), FUN_140005ff4 (link
+ * terminator with CB=0). Chunks across the pre-allocated 64 KiB LL ring
+ * (2,729 data descriptors per doorbell). Caller holds xfer_lock[engine].
+ */
+int rpp_edma_xfer_sg(struct rpp_dev *rdev, int engine, int ch,
+		     struct sg_table *sgt, u64 dev_addr, int dir,
+		     u32 timeout, bool *safe)
+{
+	u32 db_reg = eng_reg(engine, DW_EDMA_WRITE_DOORBELL, DW_EDMA_READ_DOORBELL);
+	u32 err_reg = eng_reg(engine, DW_EDMA_WRITE_LL_ERR_EN, DW_EDMA_READ_LL_ERR_EN);
+	struct rpp_edma_ll_desc *ring = rdev->ll_cpu[engine];
+	struct scatterlist *sg;
+	unsigned int i, n = 0;
+	u64 dev = dev_addr;
+	int ret = 0;
 
-	/* FUN_14000f3a0 tail: channel must report idle within timeout x 10 us */
-	ret = readx_poll_timeout(ioread32, rdev->edma + ch_reg(engine, ch, DW_EDMA_CH_CONTROL1),
-				 v, !ch_busy((v >> 5) & 3), 10, (u64)max(timeout, 1u) * 10);
-	if (ret) {
-		st = (v >> 5) & 3;
-		dev_err(rdev->dev, "eDMA %s ch%d done but status %u\n",
-			engine ? "rd" : "wr", ch, st);
-		if (v == 0xffffffff) {
-			rpp_edma_mark_unstopped(rdev, engine, RPP_STOP_BOTH, safe, ch);
-			return -EIO;
+	if (safe)
+		*safe = true;
+	if (!ring) {
+		/* Fallback if LL ring allocation failed at init */
+		for_each_sgtable_dma_sg(sgt, sg, i) {
+			dma_addr_t h = sg_dma_address(sg);
+			u32 len = sg_dma_len(sg);
+			bool seg_safe;
+
+			ret = dir == RPP_XFER_WRITE ?
+			      rpp_edma_xfer(rdev, engine, ch, h, dev, len, timeout, &seg_safe) :
+			      rpp_edma_xfer(rdev, engine, ch, dev, h, len, timeout, &seg_safe);
+			if (!seg_safe && safe)
+				*safe = false;
+			if (ret)
+				return ret;
+			dev += len;
 		}
-		/* done-but-busy: request abort, then poison without claiming stop */
-		ew(rdev, db_reg, BIT(31) | (ch & 7));
-		ew(rdev, clr_reg, done | abort);
-		rpp_edma_mark_unstopped(rdev, engine, RPP_STOP_ENGINE, safe, ch);
-		return -ETIMEDOUT;
+		return 0;
 	}
-	/* valid, readable CONTROL1 observed not-busy: buffer release is safe */
+
+	if (ch >= (engine == RPP_ENGINE_WRITE ? rdev->num_wr_chans : rdev->num_rd_chans))
+		return -EINVAL;
+	if (rpp_dev_is_dead(rdev))
+		return -ENODEV;
+	if (engine >= 0 && engine < 2 && rdev->engine_poisoned[engine]) {
+		dev_err(rdev->dev, "eDMA %s engine poisoned, refusing LL submit\n",
+			engine ? "rd" : "wr");
+		return -EIO;
+	}
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		dma_addr_t h = sg_dma_address(sg);
+		u32 len = sg_dma_len(sg);
+		u64 sar = dir == RPP_XFER_WRITE ? (u64)h : dev;
+		u64 dar = dir == RPP_XFER_WRITE ? dev : (u64)h;
+		bool last_sg = (i + 1 == sgt->nents);
+		bool flush;
+
+		ring[n].size = cpu_to_le32(len);
+		ring[n].sar_lo = cpu_to_le32(lower_32_bits(sar));
+		ring[n].sar_hi = cpu_to_le32(upper_32_bits(sar));
+		ring[n].dar_lo = cpu_to_le32(lower_32_bits(dar));
+		ring[n].dar_hi = cpu_to_le32(upper_32_bits(dar));
+		flush = last_sg || (n + 1 == RPP_EDMA_LL_MAX_DATA);
+		ring[n].ctrl = cpu_to_le32(DW_EDMA_LL_CB |
+					   (flush ? (DW_EDMA_LL_LIE | DW_EDMA_LL_RIE) : 0));
+		n++;
+		dev += len;
+
+		if (flush) {
+			/* Terminator link element: LLP=1, CB=0 (mismatches CCS=1) */
+			memset(&ring[n], 0, sizeof(ring[n]));
+			ring[n].ctrl = cpu_to_le32(DW_EDMA_LL_LLP);
+
+			ret = rpp_edma_prep_ch(rdev, engine, ch);
+			if (ret)
+				return ret;
+
+			ew(rdev, err_reg, er(rdev, err_reg) | BIT(ch) | BIT(16 + ch));
+			ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1), DW_EDMA_CTRL1_LL);
+			ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_CONTROL1_HI), 0);
+			ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_LLP_LO),
+			   lower_32_bits(rdev->ll_bus[engine]));
+			ew(rdev, ch_reg(engine, ch, DW_EDMA_CH_LLP_HI),
+			   upper_32_bits(rdev->ll_bus[engine]));
+			rpp_edma_set_arb_zero(rdev, engine, ch);
+			wmb();
+			ew(rdev, db_reg, ch & 7);
+
+			ret = rpp_edma_wait(rdev, engine, ch, timeout, safe, "ll");
+			if (ret)
+				return ret;
+			n = 0;
+		}
+	}
 	return 0;
 }
 

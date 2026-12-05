@@ -37,6 +37,9 @@
 
 #define MBOX_POWER		0xabcd4405
 #define MBOX_FREQ		0xabcd4406
+#define MBOX_ISR_EN_MAGIC	0xabcd4000
+#define MBOX_ISR_EN_MASK	0x00003fff
+#define MBOX_ISR_EN_OFF		0x64
 #define MBOX_TAIL		0x89abcdef
 #define MBOX_OFF		0x90
 #define MBOX_ACK_POWER		0x34
@@ -51,6 +54,7 @@
 extern uint mpu_cmds;	/* rpp_main.c */
 #define CMD_POWER	BIT(0)
 #define CMD_FREQ	BIT(1)
+#define CMD_ISR_EN	BIT(2)
 
 /* (vdd byte, MHz) per selector, read from rpp_drv_win.sys .rdata */
 static const struct { u8 b; u16 mhz; } freq_tab_chip7[16] = {
@@ -234,6 +238,11 @@ int rpp_mpu_set_freq(struct rpp_dev *rdev, u32 param)
 	u32 val = param, saved;
 	int ret;
 
+	if (rdev->cfg_version < 3)
+		return -EOPNOTSUPP;
+	if (!(mpu_cmds & CMD_FREQ))
+		return -EPERM;
+
 	if (ver >= FREQ_ENCODE_MIN_VER) {
 		unsigned int idx = (param >> 3) & 0xf;
 
@@ -272,14 +281,51 @@ int rpp_mpu_set_freq(struct rpp_dev *rdev, u32 param)
 }
 
 /*
- * After the firmware is running: read the version block, then the D0EntryPost
- * defaults (first time) or restore the user's settings (resume).
+ * FUN_14000f004 (rpp_mpu_isr_enable): arm MPU-to-host interrupts by setting
+ * bits[31:14] of cmd_base+0x64 (or BAR0+0x64 on legacy/BAR-mapped configs)
+ * to 0xabcd4000 while preserving bits[13:0]. Called in Windows D0EntryPost
+ * right after firmware load, before reading version_info or sending power/freq.
+ */
+static int rpp_mpu_isr_enable(struct rpp_dev *rdev)
+{
+	__le32 v = 0;
+	u32 val;
+	int ret;
+
+	if (rpp_dev_is_dead(rdev))
+		return -ENODEV;
+	if (rdev->cfg_version < 3 || rdev->cmd_base == CMD_BASE_BAR) {
+		if (rdev->sim || !rdev->bar[RPP_BAR_MEM])
+			return 0;
+		val = ioread32(rdev->bar[RPP_BAR_MEM] + MBOX_ISR_EN_OFF);
+		if (val == 0xffffffff) {
+			rpp_mark_dead(rdev, "mpu-isr-en");
+			return -ENODEV;
+		}
+		val = (val & MBOX_ISR_EN_MASK) | MBOX_ISR_EN_MAGIC;
+		iowrite32(val, rdev->bar[RPP_BAR_MEM] + MBOX_ISR_EN_OFF);
+		return 0;
+	}
+	ret = rpp_mpu_xfer(rdev, mbox_dev(rdev, MBOX_ISR_EN_OFF), &v, 4,
+			   RPP_XFER_READ, 1000);
+	if (ret)
+		return ret;
+	val = (le32_to_cpu(v) & MBOX_ISR_EN_MASK) | MBOX_ISR_EN_MAGIC;
+	v = cpu_to_le32(val);
+	return rpp_mpu_xfer(rdev, mbox_dev(rdev, MBOX_ISR_EN_OFF), &v, 4,
+			    RPP_XFER_WRITE, 1000);
+}
+
+/*
+ * After the firmware is running: optionally enable MPU interrupts, read the
+ * version block, then apply D0EntryPost defaults (first time) or restore the
+ * user's settings (resume).
  */
 void rpp_mpu_post_boot(struct rpp_dev *rdev)
 {
 	bool first = !rdev->freq_val;
 	u32 def;
-	int ret;
+	int ret = 0;
 
 	if (!mpu_cmds) {
 		/*
@@ -291,6 +337,17 @@ void rpp_mpu_post_boot(struct rpp_dev *rdev)
 		return;
 	}
 	if (rpp_dev_is_dead(rdev))
+		return;
+
+	if (mpu_cmds & CMD_ISR_EN) {
+		ret = rpp_mpu_isr_enable(rdev);
+		if (ret)
+			dev_warn(rdev->dev, "MPU interrupt enable failed: %d\n", ret);
+		else
+			dev_info(rdev->dev, "MPU interrupts enabled\n");
+	}
+
+	if (!(mpu_cmds & (CMD_POWER | CMD_FREQ)))
 		return;
 
 	if (rdev->cfg_version < 3 || rdev->cmd_base == CMD_BASE_BAR)
@@ -439,12 +496,40 @@ irqreturn_t rpp_msg_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* FUN_14000ae90: firmware notification; Windows only counts and logs it */
+/*
+ * FUN_14000ae90 (RppMpuDpc) + FUN_14000edb8 (rpp_mpu_get_interrupt_info):
+ * firmware PVT notification (MSI vector 10). On legacy/BAR-mapped configs
+ * (cfg_version < 3 or cmd_base == 0xfffffffe) BAR0+0x60 holds alert type
+ * (1 = temp > 97C, 2 = voltage < 720mV, 3 = critical), +0x70 pvt, +0x18 clk.
+ */
 irqreturn_t rpp_note_irq(int irq, void *data)
 {
 	struct rpp_dev *rdev = data;
 
 	rdev->note_count++;
+	if (!rdev->sim && !rpp_dev_is_dead(rdev) && rdev->bar[RPP_BAR_MEM] &&
+	    (rdev->cfg_version < 3 || rdev->cmd_base == CMD_BASE_BAR)) {
+		u32 type = ioread32(rdev->bar[RPP_BAR_MEM] + 0x60);
+		u32 pvt = ioread32(rdev->bar[RPP_BAR_MEM] + 0x70);
+		u32 clk = ioread32(rdev->bar[RPP_BAR_MEM] + 0x18);
+
+		if (type == 0xffffffff) {
+			rpp_mark_dead(rdev, "note-irq");
+			return IRQ_HANDLED;
+		}
+		if (type == 1)
+			dev_warn_ratelimited(rdev->dev,
+					     "MPU PVT warning: temp > 97C, freq reduced to %u MHz (pvt %#x)\n",
+					     clk, pvt);
+		else if (type == 2)
+			dev_warn_ratelimited(rdev->dev,
+					     "MPU PVT warning: voltage < 720mV, freq reduced to %u MHz (pvt %#x)\n",
+					     clk, pvt);
+		else if (type == 3)
+			dev_err_ratelimited(rdev->dev,
+					    "MPU PVT critical alert (pvt %#x, clk %u MHz)\n",
+					    pvt, clk);
+	}
 	return IRQ_HANDLED;
 }
 

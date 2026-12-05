@@ -32,10 +32,11 @@ MODULE_PARM_DESC(stage, "bring-up depth: 0 map only, 1 +eDMA init, 2 +firmware (
  * this laptop, even with the card passed through to a VM).
  *   bit 0: power-state mailbox (0xabcd4405), post-boot "active" + ioctl
  *   bit 1: frequency mailbox (0xabcd4406), post-boot default + ioctl
+ *   bit 2: MPU interrupt enable (0xabcd4000 @ cmd_base+0x64, FUN_14000f004)
  */
 uint mpu_cmds;
 module_param(mpu_cmds, uint, 0444);
-MODULE_PARM_DESC(mpu_cmds, "enable MPU mailbox commands: bit0 power, bit1 frequency (default 0 = off)");
+MODULE_PARM_DESC(mpu_cmds, "enable MPU mailbox commands: bit0 power, bit1 freq, bit2 isr_en (default 0 = off)");
 
 static uint msi_vecs = 1;
 module_param(msi_vecs, uint, 0444);
@@ -282,6 +283,13 @@ static int rpp_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	INIT_LIST_HEAD(&rdev->quarantine);
 	INIT_KFIFO(rdev->msgs);
 	INIT_LIST_HEAD(&rdev->ev_files);
+	{
+		int e, c;
+
+		for (e = 0; e < 2; e++)
+			for (c = 0; c < DW_EDMA_MAX_CH; c++)
+				init_completion(&rdev->xfer_done[e][c]);
+	}
 	rdev->pdev = pci_dev_get(pdev);
 	rdev->dev = &pdev->dev;
 	rdev->irq = -1;
@@ -366,6 +374,7 @@ void rpp_dev_free(struct kref *ref)
 	 * live DMA may touch. P3 adds the reset-gated drain.
 	 */
 	WARN_ON(!list_empty(&rdev->quarantine));
+	rpp_edma_free_ll(rdev);
 	if (rdev->id >= 0)
 		ida_free(&rpp_ida, rdev->id);
 	if (rdev->pdev)
@@ -424,6 +433,17 @@ static struct pci_driver rpp_pci_driver = {
 static bool sim;
 module_param(sim, bool, 0444);
 MODULE_PARM_DESC(sim, "test only: expose a simulated card, do not touch hardware");
+
+/*
+ * Gate for the sim-only loss-race self-test in rpp_edma.c. True only when the
+ * module was loaded with sim=1, so the test hook can never be triggered on a
+ * hardware build.
+ */
+bool rpp_selftest_enabled(void);
+bool rpp_selftest_enabled(void)
+{
+	return sim;
+}
 
 static int __init rpp_init(void)
 {
