@@ -196,8 +196,8 @@ int rpp_get_info(struct rpp_ctx *ctx, struct rpp_dev_info *out)
 	p.subcmd = 2;
 	if (ioctl(ctx->fd, RPP_IOCTL_GET_HW_PARAM, &p) == 0) {
 		out->bar0_size = p.data.bar_sizes[0];
-		out->bar2_size = p.data.bar_sizes[1];
-		out->bar4_size = p.data.bar_sizes[2];
+		out->bar2_size = p.data.bar_sizes[2];
+		out->bar4_size = p.data.bar_sizes[4];
 	}
 
 	memset(&p, 0, sizeof(p));
