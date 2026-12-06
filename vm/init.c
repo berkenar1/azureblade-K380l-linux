@@ -100,6 +100,11 @@ int main(void)
 				_exit(1);
 			}
 			wait(NULL);
+			if (fork() == 0) {
+				execl("/rpp_cli", "rpp_cli", "llm-test", NULL);
+				_exit(1);
+			}
+			wait(NULL);
 		}
 
 		/* remove path + second probe (firmware already running) + remove */

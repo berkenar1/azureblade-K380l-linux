@@ -194,6 +194,10 @@ def _load_lib(lib_path: str | None = None) -> C.CDLL:
         C.c_void_p, C.POINTER(RppRing), C.c_void_p, C.c_int, C.POINTER(RppExecResult),
     ]
     lib.rpp_ring_submit.restype = C.c_int
+    lib.rpp_rt_wait_all_idle.argtypes = [C.c_void_p, C.c_int]
+    lib.rpp_rt_wait_all_idle.restype = C.c_int
+    lib.rpp_rt_read_core_cycles.argtypes = [C.c_void_p, C.POINTER(C.c_uint64)]
+    lib.rpp_rt_read_core_cycles.restype = C.c_int
     return lib
 
 
@@ -249,6 +253,14 @@ class RppDevice:
         st = RppSchedSnapshot()
         _check(self._lib.rpp_sched_status(self._ctx, C.byref(st)), "rpp_sched_status")
         return st
+
+    def wait_all_idle(self, timeout_ms: int = 2000) -> None:
+        _check(self._lib.rpp_rt_wait_all_idle(self._ctx, timeout_ms), "rpp_rt_wait_all_idle")
+
+    def core_cycles(self) -> int:
+        c = C.c_uint64(0)
+        _check(self._lib.rpp_rt_read_core_cycles(self._ctx, C.byref(c)), "rpp_rt_read_core_cycles")
+        return c.value
 
     def load_graph(self, blob: bytes) -> RppGraph:
         g = RppGraph()

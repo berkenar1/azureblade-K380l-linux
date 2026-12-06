@@ -22,6 +22,7 @@
 
 #include "../lib/rpp.h"
 #include "../lib/rpp_runtime.h"
+#include "../lib/rpp_llm.h"
 #include <errno.h>
 
 static uint64_t now_us(void)
@@ -322,6 +323,100 @@ static int cmd_pipeline_test(struct rpp_ctx *ctx)
 	return 0;
 }
 
+static int write_file_all(const char *path, const void *buf, size_t len)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		return -1;
+	ssize_t n = write(fd, buf, len);
+	close(fd);
+	return (n == (ssize_t)len) ? 0 : -1;
+}
+
+static size_t build_llm_stage_blob(uint8_t *out, uint32_t q2_ddr, uint16_t ev_id,
+				   const char *in_name, uint32_t in_ddr,
+				   const char *out_name, uint32_t out_ddr)
+{
+	size_t pos = build_stage_blob(out, q2_ddr, ev_id);
+	if (in_name) {
+		struct rpp_tensor_desc td;
+		memset(&td, 0, sizeof(td));
+		snprintf(td.name, sizeof(td.name), "%s", in_name);
+		td.dev_addr = in_ddr;
+		td.byte_size = 64;
+		struct rpp_graph_section_hdr h = {
+			.content_type = RPP_SEC_IO_INPUT | 0x8U,
+			.length = sizeof(td),
+			.dev_addr = 0,
+		};
+		memcpy(out + pos, &h, sizeof(h)); pos += sizeof(h);
+		memcpy(out + pos, &td, sizeof(td)); pos += sizeof(td);
+	}
+	if (out_name) {
+		struct rpp_tensor_desc td;
+		memset(&td, 0, sizeof(td));
+		snprintf(td.name, sizeof(td.name), "%s", out_name);
+		td.dev_addr = out_ddr;
+		td.byte_size = 64;
+		struct rpp_graph_section_hdr h = {
+			.content_type = RPP_SEC_IO_OUTPUT | 0x8U,
+			.length = sizeof(td),
+			.dev_addr = 0,
+		};
+		memcpy(out + pos, &h, sizeof(h)); pos += sizeof(h);
+		memcpy(out + pos, &td, sizeof(td)); pos += sizeof(td);
+	}
+	return pos;
+}
+
+static int cmd_llm_test(struct rpp_ctx *ctx)
+{
+	const char *root = "/tmp/rpp_llm_test";
+	const uint32_t io_ddr = 0x00140000U;
+	uint8_t b0[512], b1[512], b2[512];
+
+	mkdir("/tmp", 0755);
+	mkdir(root, 0755);
+	mkdir("/tmp/rpp_llm_test/top0", 0755);
+	mkdir("/tmp/rpp_llm_test/mid0", 0755);
+	mkdir("/tmp/rpp_llm_test/bot0", 0755);
+
+	size_t l0 = build_llm_stage_blob(b0, 0x00134000U, 20, "hidden_states.1", io_ddr, NULL, 0);
+	size_t l1 = build_llm_stage_blob(b1, 0x00135000U, 21, NULL, 0, NULL, 0);
+	size_t l2 = build_llm_stage_blob(b2, 0x00136000U, 22, NULL, 0, "logits", io_ddr);
+
+	if (write_file_all("/tmp/rpp_llm_test/top0/graph_param_0", b0, l0) < 0 ||
+	    write_file_all("/tmp/rpp_llm_test/mid0/graph_param_0", b1, l1) < 0 ||
+	    write_file_all("/tmp/rpp_llm_test/bot0/graph_param_0", b2, l2) < 0) {
+		perror("write synthetic llm model");
+		return 1;
+	}
+
+	struct rpp_llm llm;
+	if (rpp_llm_load_dir(&llm, ctx, root, RPP_LOAD_UNIQ) < 0) {
+		perror("rpp_llm_load_dir");
+		return 1;
+	}
+
+	uint32_t tx[16], rx[16];
+	for (unsigned i = 0; i < 16; i++)
+		tx[i] = 0x70ce0000U | i;
+	memset(rx, 0, sizeof(rx));
+
+	uint64_t step_us = 0;
+	if (rpp_llm_step(&llm, tx, sizeof(tx), rx, sizeof(rx), 1000, &step_us) < 0 ||
+	    memcmp(tx, rx, sizeof(tx)) != 0) {
+		fprintf(stderr, "llm-test failed!\n");
+		rpp_llm_destroy(&llm);
+		return 1;
+	}
+
+	printf("LLM Orchestrator (%u stages, in='%s' out='%s'): step %" PRIu64 " us [OK]\n",
+	       llm.num_stages, llm.input_tensor, llm.output_tensor, step_us);
+	rpp_llm_destroy(&llm);
+	return 0;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -333,6 +428,7 @@ static void usage(const char *prog)
 		"  memtest              Probe LPDDR size (up to 8 GiB) and eDMA bandwidth\n"
 		"  bench [N]            Run N pipelined Q1->Q2 hardware dispatches (default 16)\n"
 		"  pipeline-test        Run 3-stage multi-graph runtime test + diag dump\n"
+		"  llm-test             Run synthetic 3-stage LLM dir load + step test\n"
 		"  run <graph.bin>      Load and execute a compiled RPP TLV graph\n",
 		prog);
 }
@@ -385,6 +481,8 @@ int main(int argc, char **argv)
 		rc = cmd_bench(ctx, n);
 	} else if (!strcmp(cmd, "pipeline-test")) {
 		rc = cmd_pipeline_test(ctx);
+	} else if (!strcmp(cmd, "llm-test")) {
+		rc = cmd_llm_test(ctx);
 	} else if (!strcmp(cmd, "run") && argi < argc) {
 		rc = cmd_run(ctx, argv[argi]);
 	} else {
