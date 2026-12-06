@@ -34,6 +34,8 @@
 #define SCHED_CTRL		0x0f0U
 #define SCHED_IDLE_MASK		0x0f4U
 #define SCHED_IRQ_STAT(i)	(0x0f8U + (i) * 4U)
+#define SCHED_CORE_BIND		0x0fcU
+#define SCHED_IRQ_CFG_A		0x104U
 #define SCHED_IRQ_CFG0		0x108U
 #define SCHED_IRQ_CFG1		0x10cU
 #define SCHED_Q_CREDIT(i)	(0x110U + (i) * 4U)
@@ -42,7 +44,20 @@
 #define COMP_STATUS		0x16cU
 #define COMP_PAYLOAD_OFF	0x170U
 #define COMP_CTRL		0x174U
+#define SCHED_ARB_CFG		0x180U
 #define SCHED_MODE		0x190U
+#define SCHED_SOFT_RESET	0x194U
+
+/* 40-bit SoC CDMA & NPU Core control registers (HARDWARE_INTERFACE.md §23) */
+#define RPP_SOC_CDMA_CTRL	0x1003000000ULL
+#define RPP_SOC_CDMA_CFG0	0x1003000040ULL
+#define RPP_SOC_CDMA_CFG1	0x1003000044ULL
+#define RPP_SOC_CDMA_CFG2	0x1003000048ULL
+#define RPP_SOC_CDMA_AUX	0x1003000150ULL
+#define RPP_SOC_CORE_ENABLE	0x100300401cULL
+#define RPP_SOC_ICACHE_TRIG	0x1003004080ULL
+#define RPP_SOC_ICACHE_START	0x1003004084ULL
+#define RPP_SOC_ICACHE_END	0x1003004088ULL
 #define SCHED_CFG0		0x300U
 #define SCHED_CFG1		0x310U
 
@@ -312,9 +327,25 @@ int rpp_sched_init(struct rpp_ctx *ctx, uint32_t empty_ring_base)
 		return -1;
 	}
 
-	/* Matches dNPULibrary.dll 0x18022a526..0x18022a65d */
+	/* Matches dNPULibrary.dll 0x18022a415..0x18022a65d (HARDWARE_INTERFACE.md §23.1) */
+	(void)rpp_soc_write32(ctx, RPP_SOC_CDMA_CFG0, 0x00020000U);
+	(void)rpp_soc_write32(ctx, RPP_SOC_CDMA_CFG1, 0x00020000U);
+	(void)rpp_soc_write32(ctx, RPP_SOC_CDMA_CFG2, 0x00021000U);
+	(void)rpp_soc_write32(ctx, RPP_SOC_CDMA_AUX, 0U);
+	(void)rpp_soc_write32(ctx, RPP_SOC_CDMA_CTRL, 0x0a001010U);
+
+	wr32(ctx->sched, SCHED_SOFT_RESET, 1);
+	usleep(1000);
+	wr32(ctx->sched, SCHED_SOFT_RESET, 0);
+
+	wr32(ctx->sched, SCHED_ARB_CFG, 0x11);
+	wr32(ctx->sched, SCHED_IRQ_STAT(0), 0x10);
+	wr32(ctx->sched, SCHED_CORE_BIND, 0x03004000U);
+	wr32(ctx->sched, SCHED_IRQ_CFG_A, 0);
 	wr32(ctx->sched, SCHED_IRQ_CFG0, 0);
 	wr32(ctx->sched, SCHED_IRQ_CFG1, 0);
+	(void)rpp_soc_write32(ctx, RPP_SOC_CORE_ENABLE, 0x3U);
+
 	wr32(ctx->sched, SCHED_MODE, 6);
 	for (unsigned i = 0; i < 11; i++)
 		wr32(ctx->sched, SCHED_Q_CREDIT(i), 0x10);
@@ -546,6 +577,14 @@ int rpp_graph_load(struct rpp_ctx *ctx, const void *blob, size_t blob_len,
 				if (hdr.dev_addr + hdr.length > 0x200000000ULL) {
 					errno = ERANGE;
 					return -1;
+				}
+				if (type == RPP_SEC_KERN_FUNC) {
+					/* Invalidate NPU core I-cache range (0x180229c4b) */
+					(void)rpp_soc_write32(ctx, RPP_SOC_ICACHE_START,
+							      (uint32_t)hdr.dev_addr);
+					(void)rpp_soc_write32(ctx, RPP_SOC_ICACHE_END,
+							      (uint32_t)(hdr.dev_addr + hdr.length));
+					(void)rpp_soc_write32(ctx, RPP_SOC_ICACHE_TRIG, 1U);
 				}
 				if (rpp_dma_write(ctx, payload, hdr.length, hdr.dev_addr) < 0)
 					return -1;

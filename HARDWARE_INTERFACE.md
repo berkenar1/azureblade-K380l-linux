@@ -1016,3 +1016,46 @@ Note: `graph_crypt.dll` (22 KB) exports `weights_decrypt` / `weights_encrypt`
 for optional encrypted weight containers. The open-source `librpp` loader
 (`rpp_graph_load()` / `rpp_graph_exec()`) implements the standard unencrypted
 TLV container ABI directly.
+
+---
+
+## 23. CDMA (`0x10_0300_0000`) & NPU Core (`0x10_0300_4000`) Init & I-Cache ABI
+
+Reverse-engineered from `dNPULibrary.dll` (`0x18022a415`–`0x18022a5e9`,
+`0x180229c4b`–`0x180229cb5`) and `firmware.bin` (`0x1094d4`, `0x10a19e`).
+
+### 23.1 Complete Cold-Init Sequence (CDMA + Scheduler + NPU Cores)
+
+| Step | Dev Addr (`0x10_...`) | Value | Meaning |
+|---|---|---|---|
+| 1 | `0x03000040` | `0x00020000` | CDMA buffer/burst config 0 |
+| 2 | `0x03000044` | `0x00020000` | CDMA buffer/burst config 1 |
+| 3 | `0x03000048` | `0x00021000` | CDMA buffer/burst config 2 |
+| 4 | `0x03000150` | `0x00000000` | CDMA aux clear |
+| 5 | `0x03000000` | `0x0a001010` | **CDMA global control / enable** |
+| 6 | `0x02080194` | `1` → 1 ms → `0` | **Scheduler soft-reset pulse** |
+| 7 | `0x02080180` | `0x00000011` | Scheduler arb/dispatch config |
+| 8 | `0x020800f8` | `0x00000010` | Scheduler IRQ/status config |
+| 9 | `0x020800fc` | `0x03004000` | **Bind scheduler to NPU Core base** |
+| 10 | `0x02080104/108/10c` | `0` | Clear scheduler IRQ/cfg regs |
+| 11 | `0x0300401c` | `0x00000003` | **Enable NPU Core 0 & Core 1** |
+| 12 | `0x02080190` | `0x00000006` | `SCHED_MODE` |
+| 13 | `0x02080110..0x138` | `0x00000010` | 11 × `SCHED_Q_CREDIT` |
+| 14 | `0x020800f0` | `ring_sz \| BIT(29)` | `SCHED_CTRL` ring enable strobe |
+| 15 | `Q0..Q9` | `HEAD/TAIL/START=1` | Arm all 10 hardware queues |
+
+### 23.2 NPU Core Registers (`0x10_0300_4000`) & I-Cache Invalidation
+
+| Dev Addr (`0x10_...`) | Access | Description |
+|---|---|---|
+| `0x03004000` | RO | `CORE_BUSY` (`[1:0]`, `1=BUSY, 0=IDLE`) |
+| `0x0300401c` | RW | `CORE_ENABLE` (`0x3` = enable cores 0 & 1) |
+| `0x03004050` / `0x03004054` | RO | Core PC / progress counters (polled by MPU hang monitor `0x10a19e`) |
+| `0x03004070` / `0x03004074` | RO | 64-bit Core cycle counter (`0x1094d4`) |
+| `0x03004080` | WO | `ICACHE_INV_TRIG`: write `1` to invalidate `[START .. END)` |
+| `0x03004084` | RW | `ICACHE_INV_START`: DDR start addr of `g_kern_func` |
+| `0x03004088` | RW | `ICACHE_INV_END`: DDR end addr (`dev_addr + length`) |
+
+Whenever `RPP_SEC_KERN_FUNC` (`0x00100000`) is loaded by `rpp_graph_load()`,
+write `dev_addr` → `0x03004084`, `dev_addr + length` → `0x03004088`, and
+`1` → `0x03004080` so the NPU cores fetch fresh microcode from LPDDR.
