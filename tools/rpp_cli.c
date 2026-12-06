@@ -21,6 +21,8 @@
 #include <unistd.h>
 
 #include "../lib/rpp.h"
+#include "../lib/rpp_runtime.h"
+#include <errno.h>
 
 static uint64_t now_us(void)
 {
@@ -247,6 +249,79 @@ static int cmd_bench(struct rpp_ctx *ctx, unsigned iters)
 	return 0;
 }
 
+static size_t build_stage_blob(uint8_t *out, uint32_t q2_ddr, uint16_t ev_id)
+{
+	size_t pos = 0;
+	uint32_t qmap[3] = { 2U, 64U, q2_ddr };
+	struct rpp_graph_section_hdr h1 = {
+		.content_type = RPP_SEC_QUEUE_MAP,
+		.length = sizeof(qmap),
+		.dev_addr = 0,
+	};
+	memcpy(out + pos, &h1, sizeof(h1)); pos += sizeof(h1);
+	memcpy(out + pos, qmap, sizeof(qmap)); pos += sizeof(qmap);
+
+	uint32_t q2_desc[16];
+	memset(q2_desc, 0, sizeof(q2_desc));
+	q2_desc[0] = ((uint32_t)ev_id << 8) | 0x01U;
+	q2_desc[8] = ((uint32_t)ev_id << 8) | 0x02U;
+	struct rpp_graph_section_hdr h2 = {
+		.content_type = RPP_SEC_SCHE_DESC,
+		.length = sizeof(q2_desc),
+		.dev_addr = q2_ddr,
+	};
+	memcpy(out + pos, &h2, sizeof(h2)); pos += sizeof(h2);
+	memcpy(out + pos, q2_desc, sizeof(q2_desc)); pos += sizeof(q2_desc);
+	return pos;
+}
+
+static int cmd_pipeline_test(struct rpp_ctx *ctx)
+{
+	struct rpp_runtime rt;
+	uint8_t b_top[256], b_mid[256], b_bot[256];
+	size_t l_top = build_stage_blob(b_top, 0x00130000U, 10);
+	size_t l_mid = build_stage_blob(b_mid, 0x00131000U, 11);
+	size_t l_bot = build_stage_blob(b_bot, 0x00132000U, 12);
+
+	if (rpp_rt_init(&rt, ctx, 0x00100000U, 16, 0x00120000U, true) < 0) {
+		perror("rpp_rt_init");
+		return 1;
+	}
+	if (rpp_rt_register_graph(&rt, "top", b_top, l_top, RPP_LOAD_UNIQ) < 0 ||
+	    rpp_rt_register_graph(&rt, "mid0", b_mid, l_mid, RPP_LOAD_UNIQ) < 0 ||
+	    rpp_rt_register_graph(&rt, "bot", b_bot, l_bot, RPP_LOAD_UNIQ) < 0) {
+		perror("rpp_rt_register_graph");
+		rpp_rt_destroy(&rt);
+		return 1;
+	}
+	/* Verify DDR overlap protection rejects duplicate DDR range */
+	if (rpp_rt_register_graph(&rt, "dup", b_mid, l_mid, RPP_LOAD_UNIQ) == 0 ||
+	    errno != EADDRINUSE) {
+		fprintf(stderr, "pipeline-test: overlap check failed!\n");
+		rpp_rt_destroy(&rt);
+		return 1;
+	}
+
+	const char *stages[] = { "top", "mid0", "bot" };
+	uint64_t total_us = 0;
+	if (rpp_rt_exec_pipeline(&rt, stages, 3, true, 1000, &total_us) < 0) {
+		perror("rpp_rt_exec_pipeline");
+		rpp_rt_dump_diag(ctx, stderr);
+		rpp_rt_destroy(&rt);
+		return 1;
+	}
+	if (rpp_rt_wait_all_idle(ctx, 1000) < 0) {
+		perror("rpp_rt_wait_all_idle");
+		rpp_rt_destroy(&rt);
+		return 1;
+	}
+	printf("Multi-Graph Pipeline (top->mid0->bot, overlap guard OK): %" PRIu64 " us [OK]\n",
+	       total_us);
+	rpp_rt_dump_diag(ctx, stdout);
+	rpp_rt_destroy(&rt);
+	return 0;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -257,6 +332,7 @@ static void usage(const char *prog)
 		"  freq <hex>           Set MPU frequency param (e.g. 0x1d)\n"
 		"  memtest              Probe LPDDR size (up to 8 GiB) and eDMA bandwidth\n"
 		"  bench [N]            Run N pipelined Q1->Q2 hardware dispatches (default 16)\n"
+		"  pipeline-test        Run 3-stage multi-graph runtime test + diag dump\n"
 		"  run <graph.bin>      Load and execute a compiled RPP TLV graph\n",
 		prog);
 }
@@ -307,6 +383,8 @@ int main(int argc, char **argv)
 	} else if (!strcmp(cmd, "bench")) {
 		unsigned n = (argi < argc) ? (unsigned)strtoul(argv[argi], NULL, 0) : 16U;
 		rc = cmd_bench(ctx, n);
+	} else if (!strcmp(cmd, "pipeline-test")) {
+		rc = cmd_pipeline_test(ctx);
 	} else if (!strcmp(cmd, "run") && argi < argc) {
 		rc = cmd_run(ctx, argv[argi]);
 	} else {
