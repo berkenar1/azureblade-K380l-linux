@@ -1059,3 +1059,16 @@ Reverse-engineered from `dNPULibrary.dll` (`0x18022a415`–`0x18022a5e9`,
 Whenever `RPP_SEC_KERN_FUNC` (`0x00100000`) is loaded by `rpp_graph_load()`,
 write `dev_addr` → `0x03004084`, `dev_addr + length` → `0x03004088`, and
 `1` → `0x03004080` so the NPU cores fetch fresh microcode from LPDDR.
+
+### 23.3 CDMA Channel Registers (`0x10_0300_0008`–`0x10_0300_0094`)
+
+From `dNPULibrary.dll` (`0x18022b61e`–`0x18022b899`, format string `"Ch%d busy: desc_addr_hi=..., desc_addr_lo=..., src_hi=..., src_lo=..., dst_hi=..., dst_lo=..., len=..."`):
+
+| Channel | `desc_addr_hi/lo` | `src_hi/lo` | `dst_hi/lo` | `len` |
+|---|---|---|---|---|
+| Ch 0 | `0x03000008` / `0x0c` | `0x03000018` / `0x1c` | `0x03000020` / `0x24` | `0x03000028` |
+| Ch 1 | `0x03000010` / `0x14` | `0x0300002c` / `0x30` | `0x03000034` / `0x38` | `0x0300003c` |
+| Ch 2 | `0x03000050` / `0x54` | `0x03000060` / `0x64` | `0x03000068` / `0x6c` | `0x03000070` |
+| Ch 3 | `0x03000058` / `0x5c` | `0x03000074` / `0x78` | `0x0300007c` / `0x80` | `0x03000084` |
+
+- `0x03000090` (WO): Debug channel select; `0x03000094` (RO): Debug status dword.

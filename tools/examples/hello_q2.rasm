@@ -1,0 +1,12 @@
+# Sample AzureBlade RPP assembly program (.rasm)
+# Assemble:   python3 tools/rpp_asm.py tools/examples/hello_q2.rasm -o /tmp/hello_q2.rpp
+# Run on NPU: ./tools/rpp_cli run /tmp/hello_q2.rpp
+
+.input  input_0  0x00150000 64
+.output output_0 0x00150000 64
+
+.data   0x00151000 0xdeadbeef 0xcafebabe 0x12345678 0x87654321
+
+.queue  2 0x00152000
+    START   5
+    END     5
