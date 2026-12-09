@@ -26,3 +26,5 @@ tools/rpp_exec
 tools/rpp_cli
 lib/librpp.a
 lib/librpp.so
+__pycache__/
+*.pyc

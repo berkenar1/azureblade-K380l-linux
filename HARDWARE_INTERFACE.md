@@ -1072,3 +1072,22 @@ From `dNPULibrary.dll` (`0x18022b61e`–`0x18022b899`, format string `"Ch%d busy
 | Ch 3 | `0x03000058` / `0x5c` | `0x03000074` / `0x78` | `0x0300007c` / `0x80` | `0x03000084` |
 
 - `0x03000090` (WO): Debug channel select; `0x03000094` (RO): Debug status dword.
+- Writing `desc_addr_lo` (`+0x00c`, `+0x014`, `+0x054`, `+0x05c`) **immediately launches** CDMA Ch0–Ch3 to fetch a 64-byte descriptor from `{desc_addr_hi[7:0], desc_addr_lo}`.
+- All `*_hi` address registers are 8-bit (`[39:32]` of the 40-bit SoC address space).
+
+### 23.4 Live-Verified Silicon Findings (2026-12-08, `1F2E:00C1`)
+
+- **On-Chip NPU SRAM**: **`0x10_0600_0000`** is live, directly host-accessible R/W SRAM (also observed as CDMA Ch1 boot destination `dst_hi=0x10, dst_lo=0x06000000`).
+- **64-Byte CDMA 4D Sub-Descriptor (`g_cdma_desc`, from `dNPULibrary.dll` `0x180236c82`)**:
+  - `+0x18..+0x24`: `blk_length0`, `blk_length1`, `blk_length2`, `blk_length3` (`4 × u32`)
+  - `+0x28..+0x3c`: `src_stride0`, `dst_stride0`, `src_stride1`, `dst_stride1`, `src_stride2`, `dst_stride2` (`6 × u32`)
+- **Kernel Parameter Table (`g_kern_para`, from `dNPULibrary.dll` `0x180236f45`)**:
+  - `+0x48`: `u32 num_params`
+  - `+0x50`: array of `u64` entries packed as `{ id:16, offs:16, size:16, padding:16 }`
+- **NPU Core (`0x10_0300_4000`) Live Register Map & `op=0x00` Launch**:
+  - `+0x000`: `0x00000f00` when idle; transitions to `0x00000003` (`[1:0]` = Core 0 & Core 1 BUSY) when Scheduler executes a 32-byte command with **`w0 & 0x1f == 0x00`** on `Q2`.
+  - `+0x014` (`0x2` idle → `0x500` active), `+0x044` (`0x2` idle → `0xd00` active), `+0x07c` = `0x20200902` (HW date; Scheduler `+0x184` = `0x20200807`).
+  - `+0x070`/`+0x074`: 64-bit Core cycle counter verified ticking at **~922 MHz** while cores execute.
+  - RW registers: `+0x024`, `+0x028`, `+0x02c` (14-bit `0x3fff` mask), `+0x030`, `+0x034`, `+0x058`, `+0x064` (1-bit, reset `1`), `+0x068` (reset `0xffffffff`), `+0x084`, `+0x088`.
+- **CRG (`0x10_1002_0000`) & RSTGEN (`0x10_1002_1000`)** (from `firmware.bin` MPU DCCM `0x10_1018_0000`):
+  - `RSTGEN +0x18` (`0x10_1002_1018`, default `0x0007071f`): pulsing `[19:16]` (`& 0xfff0ffff` → restore) cleanly resets CDMA (`CDMA_IDLE` → `0x001e00ff`). Do **not** clear `RSTGEN +0x1c`/`+0x20` while PCIe eDMA is active (fences eDMA).
